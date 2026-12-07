@@ -19,6 +19,6 @@ pub mod mailbox;
 pub mod ttinsn;
 
 use tensix_insn::isa;
-use tensix_noc::{dram, noc};
+use tensix_noc::{dram, eth, noc};
 use tensix_regs::tensix;
 use tensix_tile::{format, tile};
