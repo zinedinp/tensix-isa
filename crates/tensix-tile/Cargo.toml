@@ -13,4 +13,4 @@ links = "tensix_tile"
 [dependencies]
 
 [dev-dependencies]
-miraculix = { path = "../../../miraculix", default-features = false }
+miraculix = { version = "0.8.5", default-features = false }
