@@ -19,12 +19,9 @@
 //!
 //! # Sources, and how far they can be trusted
 //!
-//! `BlackholeA0/.../UNPACR_Regular.md` is a three-line redirect stating that the
-//! document is shared and conditionalized inline with `TTArchitecture`, so the
-//! Wormhole page is authoritative for Blackhole and is cited directly below.
-//! `FloatBitPatterns.md` is absent from the Blackhole tree entirely and is *not*
-//! marked shared, so everything sourced from it is `UNVERIFIED` — see
-//! [`bfp8_to_bf16`] and the FP16 notes on [`L1Format`].
+//! `UNPACR_Regular.md` and `FloatBitPatterns.md` describe every chip together and
+//! say where Blackhole differs (`TTArchitecture == Blackhole`), so both are
+//! authoritative here.
 //!
 //! # This is not `isa::generated::datum`
 //!
@@ -33,18 +30,21 @@
 //! L1**, which are plain and unswizzled. Converting a host buffer for the unpacker
 //! is this module's job; reading a result back out of `Dst` is that table's.
 
+mod float;
+pub use float::*;
+
 /// The format of a datum as it sits in L1.
 ///
 /// The thirteen the packer can emit and the unpacker can consume
-/// (`Packers/FormatConversion.md:85-104`). Conversion is implemented for
+/// (`Packers/FormatConversion.md:185-204`). Conversion is implemented for
 /// [`L1Format::Fp32`], [`L1Format::Bf16`] and [`L1Format::Fp16`]; the rest are
 /// enumerated because the address arithmetic depends only on
 /// [`L1Format::datum_bits`] and on whether there is an exponent section, and both
 /// are known for all of them.
 ///
 /// The numeric `InDataFormat`/`OutDataFormat` encoding is deliberately absent: it
-/// appears in neither the specification tree nor `cfg_defines.h`. See the module
-/// note in `docs/completed-plans/phases-0-10-checklist.md` open question 9.
+/// appears in neither the specification tree nor `cfg_defines.h`. The codes this
+/// stack uses, as measured, are in [`crate::format`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum L1Format {
     /// IEEE754 FP32.
@@ -55,9 +55,11 @@ pub enum L1Format {
     /// FP32 truncated to a 7-bit mantissa.
     Bf16,
     /// IEEE754 FP16 for normal values, but **no bit pattern means NaN** and
-    /// infinity is encoded differently (`FloatBitPatterns.md:67-88`).
+    /// infinity is encoded differently (`FloatBitPatterns.md`).
     Fp16,
-    /// e5m2. Follows the FP16 patterns with the mantissa cut to 2 bits.
+    /// One byte in either of two layouts, which `THCON_SEC*_REG1_Unp_LF8_4b_exp` picks: FP16's patterns
+    /// with the mantissa cut to two bits (e5m2), or four bits of exponent and three of mantissa (e4m3,
+    /// a checkpoint's FP8), whose subnormals the unpacker flushes to zero (`step473_eight_bit_formats`).
     Fp8,
     /// Block float: 8-bit sign-magnitude datum, 8-bit exponent per 16 datums.
     Bfp8,
@@ -83,8 +85,8 @@ impl L1Format {
     /// The 4-bit `InDataFormat` / `OutDataFormat` code, where it has been measured.
     ///
     /// **`MEASURED`, not documented** — a different status from the `UNVERIFIED`
-    /// marker the rest of this crate uses for Wormhole-sourced facts. Those are
-    /// hypotheses taken from a document; these are measurements taken from the
+    /// marker the rest of this crate uses for facts of a document that does not
+    /// cover Blackhole. Those are hypotheses; these are measurements taken from the
     /// simulator, because there is no document: the encoding appears in neither the
     /// specification tree nor `cfg_defines.h`.
     ///
@@ -104,7 +106,7 @@ impl L1Format {
     ///
     /// * `Packers/InputAddressGenerator.md` switches on `In_data_format & 3`, with
     ///   `0` meaning four bytes per datum. Codes 0, 4 and 8 are all four-byte, and
-    ///   `UNPACR_Regular.md:95` says the four-byte formats are exactly FP32, TF32
+    ///   `UNPACR_Regular.md:108` says the four-byte formats are exactly FP32, TF32
     ///   and INT32.
     /// * `(0, 8)` is refused as `incompatible` while `(0, 4)` runs, so 0 and 4 are
     ///   the same *kind* and 8 is not — float against integer. `UNPACR_Regular.md`
@@ -120,8 +122,8 @@ impl L1Format {
     /// per `OutDataFormat`, and moves the row into `Dst` with `MOVA2D`/`MOVB2D`. Of
     /// the sixteen, exactly three run: 4 keeps the top ten mantissa bits (TF32, as
     /// before), 5 keeps the top seven (BF16), and 1 rebiases the exponent to five
-    /// bits (FP16, `FP32ToFP16` in `UNPACR_Regular.md:515`). Code 0 is refused as
-    /// `UndefinedBehavior`, which is what `UNPACR_Regular.md:580` says FP32 into
+    /// bits (FP16, `FP32ToFP16` in `UNPACR_Regular.md:829`). Code 0 is refused as
+    /// `UndefinedBehavior`, which is what `UNPACR_Regular.md:917` says FP32 into
     /// `Src` is. `survey_src_16bit_inputs` then stages BF16 and FP16 datums in L1
     /// under the same two codes as the *input* format and gets them back bit for
     /// bit, so the codes name the L1 formats as well as the `Src` ones.
@@ -129,7 +131,8 @@ impl L1Format {
     /// BFP8/BFP4/BFP2 codes 6/7/15 are measured by `step92_bfp_formats`
     /// on ttsim and both Blackhole cards (1791297768): independent physical
     /// pack stream and all signed datum patterns through matching Src codes.
-    /// BFP `a` variants and other 8-bit codes remain unclaimed.
+    /// BFP `a` variants remain unclaimed. So do FP8 (10), INT8 and UINT8 (14) and
+    /// INT16 (9), which `step473_eight_bit_formats` has read on ttsim only.
     ///
     /// New codes require a physical conversion gate before being claimed.
     pub const fn code(self) -> Option<u32> {
@@ -164,9 +167,9 @@ impl L1Format {
     /// Width of one datum **in bits**.
     ///
     /// Bits rather than bytes because BFP4 packs two datums per byte and BFP2 packs
-    /// four (`Packers/FormatConversion.md:103`), so a byte-valued accessor could not
+    /// four (`Packers/FormatConversion.md`), so a byte-valued accessor could not
     /// describe them. The unpacker's own model has the same shape, carrying
-    /// `DatumSizeBytes` as a fraction (`UNPACR_Regular.md:92-98`).
+    /// `DatumSizeBytes` as a fraction (`UNPACR_Regular.md`).
     pub const fn datum_bits(self) -> u32 {
         match self {
             L1Format::Bfp2 | L1Format::Bfp2a => 2,
@@ -196,7 +199,7 @@ impl L1Format {
     ///
     /// "For all BFP formats, there is a separate output stream in L1 for the
     /// exponents, consisting of one byte per 16 datums"
-    /// (`Packers/FormatConversion.md:102`).
+    /// (`Packers/FormatConversion.md:202`).
     pub const fn has_exponent_section(self) -> bool {
         self.is_bfp()
     }
@@ -206,20 +209,20 @@ impl L1Format {
     pub const DATUMS_PER_EXPONENT: u32 = 16;
 }
 
-/// Bit layout of the 128-bit `TileDescriptor`, from `UNPACR_Regular.md:669-688`.
+/// Bit layout of the 128-bit `TileDescriptor`, from `UNPACR_Regular.md:1069-1088`.
 ///
 /// # Why this is hand-written
 ///
 /// "The various fields of `TileDescriptor` are not described in `cfg_defines.h`"
-/// (`UNPACR_Regular.md:669`), so `cargo xtask gen-cfg` cannot produce it: the header
+/// (`UNPACR_Regular.md:1069`), so `cargo xtask gen-cfg` cannot produce it: the header
 /// carries only a 128-bit mask with a shift of zero, which the generator renders as
-/// an opaque `tensix_regs::cfg::ConfigSpan`. The field table is in prose on that page
+/// an opaque `crate::cfg::ConfigSpan`. The field table is in prose on that page
 /// and nowhere else, which makes this the same kind of artefact as the hand-written
 /// `libttsim` bindings — transcribed, cited, and tested, because there is nothing to
 /// generate from.
 ///
 /// Reserved runs are carried as must-be-zero rather than ignored, for the reason
-/// `tensix_insn::isa::InstructionDef::fixed` gives: code that *builds* one of these has
+/// `crate::isa::InstructionDef::fixed` gives: code that *builds* one of these has
 /// to know which bits to leave alone.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub struct TileDescriptor {
@@ -340,7 +343,7 @@ impl TileDescriptor {
     ///
     /// Unlike `ZDim` and `WDim`, a zero here is **not** rewritten to one: the
     /// specification gives that rule for `ZDim` and `WDim` only
-    /// (`UNPACR_Regular.md:81-82`).
+    /// (`UNPACR_Regular.md:93-94`).
     pub const fn y_dim(self) -> u32 {
         self.get(32, 8)
     }
@@ -350,7 +353,7 @@ impl TileDescriptor {
     }
 
     /// `ZDim`, bits 48..56, with the documented zero-means-one rule applied
-    /// (`UNPACR_Regular.md:81`).
+    /// (`UNPACR_Regular.md:93`).
     pub const fn z_dim(self) -> u32 {
         let raw = self.get(48, 8);
         if raw == 0 { 1 } else { raw }
@@ -366,7 +369,7 @@ impl TileDescriptor {
     }
 
     /// `WDim`, bits 64..72, with the documented zero-means-one rule applied
-    /// (`UNPACR_Regular.md:82`).
+    /// (`UNPACR_Regular.md:94`).
     pub const fn w_dim(self) -> u32 {
         let raw = self.get(64, 8);
         if raw == 0 { 1 } else { raw }
@@ -437,7 +440,7 @@ pub enum TileImageError {
     ZeroDimension { name: &'static str },
     /// The datum count overflows what the address generator can reach. `X` reaches
     /// the input address generator as a 13-bit value scaled into a 14-bit nibble
-    /// offset, i.e. 8192 bytes of datums (`UNPACR_Regular.md:196-199`).
+    /// offset, i.e. 8192 bytes of datums (`UNPACR_Regular.md`).
     RowTooWide { x_dim: u32, limit: u32 },
     /// A sub-byte format whose row does not end on a byte boundary. Nothing in the
     /// specification describes a datum split across the boundary between rows, so
@@ -464,9 +467,11 @@ impl core::fmt::Display for TileImageError {
     }
 }
 
+impl core::error::Error for TileImageError {}
+
 impl TileImage {
     /// Bytes the datum region is aligned and padded to, and the unit the tile base
-    /// address is expressed in (`UNPACR_Regular.md:113`).
+    /// address is expressed in (`UNPACR_Regular.md:126`).
     pub const ALIGNMENT: usize = 16;
 
     /// Describe the image of a tile with this descriptor and format.
@@ -478,7 +483,7 @@ impl TileImage {
             return Err(TileImageError::ZeroDimension { name: "YDim" });
         }
 
-        // `XLimit = 8192 / max(1, DatumSizeBytes)` (`UNPACR_Regular.md:196`). For
+        // `XLimit = 8192 / max(1, DatumSizeBytes)` (`UNPACR_Regular.md:231`). For
         // sub-byte formats the divisor clamps to 1, so the limit is 8192 datums.
         let bits = format.datum_bits();
         let limit = if bits <= 8 { 8192 } else { 8192 / (bits / 8) };
@@ -508,12 +513,12 @@ impl TileImage {
     }
 
     /// Size of the tile header: `(1 + DigestSize) * 16` bytes
-    /// (`UNPACR_Regular.md:688`).
+    /// (`UNPACR_Regular.md:1088`).
     pub const fn header_bytes(self) -> usize {
         (1 + self.descriptor.digest_size() as usize) * Self::ALIGNMENT
     }
 
-    /// `XDim * YDim * ZDim * WDim` (`UNPACR_Regular.md:134`).
+    /// `XDim * YDim * ZDim * WDim` (`UNPACR_Regular.md`).
     pub const fn datum_count(self) -> usize {
         (self.descriptor.x_dim() as usize)
             * (self.descriptor.y_dim() as usize)
@@ -524,7 +529,7 @@ impl TileImage {
     /// Bytes the shared-exponent section occupies, zero for non-BFP formats.
     ///
     /// One exponent per 16 datums, then rounded up to the 16-byte alignment:
-    /// `ceil(ceil(NumElements / 16) / 16) * 16` (`UNPACR_Regular.md:132-136`).
+    /// `ceil(ceil(NumElements / 16) / 16) * 16` (`UNPACR_Regular.md`).
     pub const fn exponent_section_bytes(self) -> usize {
         if !self.format.has_exponent_section() || self.descriptor.no_bfp_exp_section() {
             return 0;
@@ -537,7 +542,7 @@ impl TileImage {
 
     /// Flat datum index of the logical coordinate, `X` fastest.
     ///
-    /// `FirstDatum = ((W * ZDim + Z) * YDim + Y) * XDim + X` (`UNPACR_Regular.md:182`).
+    /// `FirstDatum = ((W * ZDim + Z) * YDim + Y) * XDim + X` (`UNPACR_Regular.md`).
     /// This single line is what makes a tile a tile; everything else here is sizing
     /// around it.
     pub const fn datum_index(self, w: u32, z: u32, y: u32, x: u32) -> usize {
@@ -557,7 +562,7 @@ impl TileImage {
     ///
     /// A bit offset rather than a byte one so that BFP4 and BFP2 are expressible:
     /// `InAddr_Datums += FirstDatum * DatumSizeBytes` with a fractional
-    /// `DatumSizeBytes` (`UNPACR_Regular.md:204`).
+    /// `DatumSizeBytes` (`UNPACR_Regular.md:251`).
     pub const fn datum_bit_offset(self, index: usize) -> usize {
         self.datums_offset() * 8 + index * self.format.datum_bits() as usize
     }
@@ -565,7 +570,7 @@ impl TileImage {
     /// Byte offset of the exponent shared by datum `index`, or `None` when the
     /// format has no exponent section.
     ///
-    /// `InAddr_Exponents += FirstDatum / 16.` (`UNPACR_Regular.md:202`).
+    /// `InAddr_Exponents += FirstDatum / 16.` (`UNPACR_Regular.md`).
     pub const fn exponent_byte_offset(self, index: usize) -> Option<usize> {
         if self.exponent_section_bytes() == 0 {
             return None;
@@ -585,234 +590,6 @@ impl TileImage {
     }
 }
 
-/// Decode one BFP8 datum to its BF16 bit pattern.
-///
-/// Transcribed verbatim from `FloatBitPatterns.md:119-131`, which gives the logic as
-/// C. This is the hardware's own conversion, so it is the reference an encoder is
-/// checked against rather than something to improve on.
-///
-/// Note the asymmetry the table records: `Sign == 1` with `Mag == 0` is **not**
-/// negative zero, it is `-2^128` or `-Infinity` (`FloatBitPatterns.md:98`). A naive
-/// round trip of `-0.0` through BFP8 therefore does not return `-0.0`.
-///
-/// **`UNVERIFIED`**: `FloatBitPatterns.md` exists only in the Wormhole tree, and the
-/// Blackhole page that links to it does not exist.
-pub const fn bfp8_to_bf16(datum_bits: u8, exp_bits: u8) -> u16 {
-    let sign = (datum_bits >> 7) as u16;
-    let mag = datum_bits << 1;
-    if mag == 0 {
-        if sign != 0 { 0xff80 } else { 0 }
-    } else {
-        let lz = mag.leading_zeros();
-        let mag = mag << lz;
-        // `ExpBits -= LZ` in the C, on a `uint8_t`, so it wraps.
-        let exp = exp_bits.wrapping_sub(lz as u8);
-        (sign << 15) | ((exp as u16) << 7) | ((mag & 0x7e) as u16)
-    }
-}
-
-/// Decode one BFP4 datum to BF16 (`FloatBitPatterns.md:133-135`).
-///
-/// `datum_bits` carries the datum in its low four bits.
-pub const fn bfp4_to_bf16(datum_bits: u8, exp_bits: u8) -> u16 {
-    bfp8_to_bf16(datum_bits << 4, exp_bits)
-}
-
-/// Decode one BFP2 datum to BF16 (`FloatBitPatterns.md:137-139`).
-///
-/// `datum_bits` carries the datum in its low two bits.
-pub const fn bfp2_to_bf16(datum_bits: u8, exp_bits: u8) -> u16 {
-    bfp8_to_bf16(datum_bits << 6, exp_bits)
-}
-
-/// Decode one BFP8a datum to its FP16 bit pattern
-/// (`FloatBitPatterns.md:143-156`).
-///
-/// `None` where the C calls `UndefinedBehavior()` — when the exponent, after the
-/// normalising subtraction, has any of its top three bits set. Returning `None`
-/// rather than a number is the point: the hardware's behaviour there is not
-/// defined, so neither is ours.
-pub const fn bfp8a_to_fp16(datum_bits: u8, exp_bits: u8) -> Option<u16> {
-    let sign = (datum_bits >> 7) as u16;
-    let mag = datum_bits << 1;
-    if mag == 0 {
-        return Some(if sign != 0 { 0xfc00 } else { 0 });
-    }
-    let lz = mag.leading_zeros();
-    let mag = mag << lz;
-    let exp = exp_bits.wrapping_sub(lz as u8);
-    if exp & 0xe0 != 0 {
-        return None;
-    }
-    Some((sign << 15) | ((exp as u16) << 10) | (((mag & 0x7e) as u16) << 3))
-}
-
-/// Decode one BFP4a datum to FP16 (`FloatBitPatterns.md:158-160`).
-pub const fn bfp4a_to_fp16(datum_bits: u8, exp_bits: u8) -> Option<u16> {
-    bfp8a_to_fp16(datum_bits << 4, exp_bits)
-}
-
-/// Decode one BFP2a datum to FP16 (`FloatBitPatterns.md:162-164`).
-pub const fn bfp2a_to_fp16(datum_bits: u8, exp_bits: u8) -> Option<u16> {
-    bfp8a_to_fp16(datum_bits << 6, exp_bits)
-}
-
-/// Narrow FP32 to TF32 the way the unpacker does on the way into `SrcA`/`SrcB`:
-/// drop the low 13 mantissa bits (`WriteSrcTF32(DatumBits >> 13)`,
-/// `UNPACR_Regular.md:507`). Truncation, not rounding. Returned as the FP32 bit
-/// pattern of the TF32 value, which is what a `MOVA2D` back into 32-bit `Dst`
-/// yields.
-///
-/// No denormal flush here: the unpacker does not flush on this conversion, and the
-/// consumers that do (`MOVA2D`, `MVMUL`) flush on the way *out* of `Src`.
-pub const fn fp32_to_tf32(bits: u32) -> u32 {
-    bits & !0x1FFF
-}
-
-/// Widen a BF16 bit pattern to FP32. Always exact: BF16 *is* FP32 with the low 16
-/// mantissa bits dropped (`FloatBitPatterns.md:49`).
-pub const fn bf16_to_fp32(bits: u16) -> u32 {
-    (bits as u32) << 16
-}
-
-/// Narrow FP32 to BF16 by truncation — drop the low 16 bits.
-///
-/// One of the two modes the packer offers ("Truncating", via `Read_raw`;
-/// `Packers/FormatConversion.md:118-124`), so which one a caller wants is a real
-/// choice and not a detail to hide.
-pub const fn fp32_to_bf16_truncate(bits: u32) -> u16 {
-    (bits >> 16) as u16
-}
-
-/// Narrow FP32 to BF16 with round-to-nearest, ties to even.
-///
-/// The packer's other documented mode. Rounding a NaN cannot carry it into the
-/// exponent, because a NaN's exponent is already all ones and its mantissa stays
-/// non-zero under this rounding unless every retained mantissa bit is zero — which
-/// is the +/-Infinity pattern, and is what IEEE rounding of a NaN to a narrower
-/// type would do anyway.
-pub const fn fp32_to_bf16_round(bits: u32) -> u16 {
-    let lsb = (bits >> 16) & 1;
-    let bias = 0x7fff + lsb;
-    ((bits.wrapping_add(bias)) >> 16) as u16
-}
-
-/// What an FP16 bit pattern means, and whether the coprocessor agrees with IEEE.
-///
-/// FP16 is the one format where `FloatBitPatterns.md:5` tells software outright to
-/// pre- and post-process: "This is especially true for FP16 data." The coprocessor
-/// has **no bit pattern meaning NaN**, and reads `Exp == 31` as an ordinary value of
-/// exponent 16 where IEEE reads NaN or Infinity.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Fp16Reading {
-    /// IEEE and the coprocessor agree. The FP32 bit pattern is exact.
-    Agreed(u32),
-    /// `Exp == 31`. IEEE reads NaN or Infinity; the coprocessor reads the finite
-    /// value whose FP32 bit pattern this carries (`FloatBitPatterns.md:69-72`).
-    NotNanOrInfinity(u32),
-    /// `Exp == 0` with a non-zero mantissa: an IEEE denormal, and the coprocessor's
-    /// reading depends on *which unit reads it* — `SFPLOADI` treats it as normal,
-    /// `SFPLOAD` produces an FP32 denormal that later arithmetic flushes to zero,
-    /// and the Matrix Unit reads it as zero (`FloatBitPatterns.md:73-77`).
-    ///
-    /// No single FP32 value is the right answer, so none is offered.
-    ConsumerDependent,
-}
-
-/// Read an FP16 bit pattern the way the coprocessor does.
-pub const fn fp16_to_fp32(bits: u16) -> Fp16Reading {
-    let sign = (bits as u32 & 0x8000) << 16;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x03ff) as u32;
-
-    if exp == 0 {
-        if mant == 0 {
-            return Fp16Reading::Agreed(sign); // +/-0, agreed by everything
-        }
-        return Fp16Reading::ConsumerDependent;
-    }
-
-    // Exponents 1..=31 are all read as normal values by the coprocessor. For 1..=30
-    // IEEE agrees; at 31 it does not.
-    let fp32 = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-    if exp == 31 {
-        Fp16Reading::NotNanOrInfinity(fp32)
-    } else {
-        Fp16Reading::Agreed(fp32)
-    }
-}
-
-/// Why an FP32 value has no FP16 encoding the coprocessor would read back the same
-/// way.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Fp16EncodeError {
-    /// The coprocessor has no bit pattern meaning NaN, so there is nowhere to put
-    /// one (`FloatBitPatterns.md:67`).
-    NoNanEncoding,
-    /// `Exp == 31` is a finite value here, not Infinity, so encoding Infinity would
-    /// silently become 2^16 or larger.
-    NoInfinityEncoding,
-    /// Too large for the format even using `Exp == 31`, whose largest value is
-    /// `(2 - 2^-10) * 2^16`.
-    Overflow,
-    /// Would round to a denormal, whose meaning is consumer-dependent — see
-    /// [`Fp16Reading::ConsumerDependent`]. Encoding it would produce a value that
-    /// reads back differently depending on which unit reads it.
-    WouldBeDenormal,
-}
-
-/// Narrow FP32 to the FP16 the coprocessor reads, rounding to nearest, ties to even.
-///
-/// Refuses rather than approximates wherever the coprocessor's reading would differ
-/// from the host's. That is the whole point: a silent NaN-to-finite substitution is
-/// exactly the bug `FloatBitPatterns.md:5` warns about.
-pub const fn fp32_to_fp16(bits: u32) -> Result<u16, Fp16EncodeError> {
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 0xff {
-        return Err(if mant != 0 {
-            Fp16EncodeError::NoNanEncoding
-        } else {
-            Fp16EncodeError::NoInfinityEncoding
-        });
-    }
-    if exp == 0 {
-        // FP32 zero or denormal. Zero is fine; an FP32 denormal is far below FP16's
-        // denormal range and would round to zero, which loses the value silently.
-        return if mant == 0 {
-            Ok(sign)
-        } else {
-            Err(Fp16EncodeError::WouldBeDenormal)
-        };
-    }
-
-    // Unbiased exponent. The coprocessor's FP16 range is 2^-14 .. 2^16 inclusive of
-    // the exponent-31 row, which IEEE reserves.
-    let unbiased = exp - 127;
-    if unbiased < -14 {
-        return Err(Fp16EncodeError::WouldBeDenormal);
-    }
-    if unbiased > 16 {
-        return Err(Fp16EncodeError::Overflow);
-    }
-
-    // Round the 23-bit mantissa to 10 bits, nearest-even.
-    let lsb = (mant >> 13) & 1;
-    let rounded = mant + 0x0fff + lsb;
-    // Rounding may carry into the exponent.
-    let (unbiased, mant10) = if rounded & 0x0080_0000 != 0 {
-        (unbiased + 1, 0)
-    } else {
-        (unbiased, (rounded >> 13) & 0x3ff)
-    };
-    if unbiased > 16 {
-        return Err(Fp16EncodeError::Overflow);
-    }
-    Ok(sign | (((unbiased + 15) as u16) << 10) | mant10 as u16)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,7 +605,7 @@ mod tests {
 
     #[test]
     fn descriptor_fields_land_where_the_table_says() {
-        // Bit positions from `UNPACR_Regular.md:672-688`. Each field is set alone to
+        // Bit positions from `UNPACR_Regular.md`. Each field is set alone to
         // all-ones, so a field written to the wrong offset shows up as a stray word.
         // Whole 4-word images are compared because `BlobsYStart` straddles words 2
         // and 3 -- a per-word expectation could not express it.
@@ -928,7 +705,7 @@ mod tests {
 
     #[test]
     fn zero_z_and_w_mean_one_but_zero_y_does_not() {
-        // `UNPACR_Regular.md:81-82` gives the rule for ZDim and WDim only.
+        // `UNPACR_Regular.md:93-94` gives the rule for ZDim and WDim only.
         let d = face();
         assert_eq!(d.z_dim_raw(), 0);
         assert_eq!(d.z_dim(), 1);
@@ -1086,191 +863,6 @@ mod tests {
         );
         // Same XDim is fine at 16 bits per datum.
         assert!(TileImage::new(too_wide, L1Format::Bf16).is_ok());
-    }
-
-    /// `bfp8_to_bf16` against the C in `FloatBitPatterns.md:119-131`, for every
-    /// input there is.
-    ///
-    /// 65536 cases is nothing, and it means the transcription is not spot-checked
-    /// but proven equal to the document over its whole domain.
-    #[test]
-    fn bfp8_to_bf16_matches_the_documented_routine_exhaustively() {
-        /// The specification's C, transliterated as literally as Rust allows and
-        /// deliberately *not* sharing code with the implementation.
-        fn reference(datum_bits: u8, exp_bits: u8) -> u16 {
-            let sign = datum_bits >> 7;
-            let mag = datum_bits.wrapping_shl(1);
-            if mag == 0 {
-                if sign != 0 { 0xff80 } else { 0 }
-            } else {
-                let lz = mag.leading_zeros();
-                let mag = mag.wrapping_shl(lz);
-                let exp = exp_bits.wrapping_sub(lz as u8);
-                ((sign as u16) << 15) | ((exp as u16) << 7) | ((mag & 0x7e) as u16)
-            }
-        }
-
-        for datum in 0u16..=255 {
-            for exp in 0u16..=255 {
-                let (d, e) = (datum as u8, exp as u8);
-                assert_eq!(
-                    bfp8_to_bf16(d, e),
-                    reference(d, e),
-                    "datum {d:#04x}, exponent {e:#04x}"
-                );
-            }
-        }
-    }
-
-    /// The trap the table records: sign-with-zero-magnitude is not negative zero.
-    #[test]
-    fn a_negative_zero_magnitude_bfp8_datum_is_not_negative_zero() {
-        // `FloatBitPatterns.md:98`: Sign 1, Mag 0 means -2^128 or -Infinity.
-        assert_eq!(bfp8_to_bf16(0x00, 0x7f), 0x0000, "+0 is +0");
-        let negative = bfp8_to_bf16(0x80, 0x7f);
-        assert_eq!(negative, 0xff80, "-2^128 / -Infinity, not -0 (0x8000)");
-        assert_ne!(
-            negative, 0x8000,
-            "a round trip of -0.0 does not survive BFP8"
-        );
-
-        // The a-variants use the FP16 bias and say -2^16 instead.
-        assert_eq!(bfp8a_to_fp16(0x80, 0x0f), Some(0xfc00));
-        assert_eq!(bfp8a_to_fp16(0x00, 0x0f), Some(0x0000));
-    }
-
-    /// The `UndefinedBehavior()` arm of `BFP8aToFP16` becomes `None`, not a number.
-    #[test]
-    fn bfp8a_refuses_the_undefined_exponent_range() {
-        // Magnitude 0x40 -> mag = 0x80, no leading zeros, exponent unchanged.
-        assert_eq!(bfp8a_to_fp16(0x40, 0x1f), Some(0x7c00));
-        // An exponent with a top-three bit set after normalisation is undefined.
-        assert_eq!(bfp8a_to_fp16(0x40, 0x20), None);
-        assert_eq!(bfp8a_to_fp16(0x40, 0xff), None);
-        // The 4- and 2-bit variants inherit it.
-        assert_eq!(bfp4a_to_fp16(0x4, 0x20), None);
-        assert_eq!(bfp2a_to_fp16(0x1, 0x20), None);
-    }
-
-    #[test]
-    fn bfp4_and_bfp2_are_bfp8_with_the_datum_shifted_up() {
-        for exp in [0u8, 0x3f, 0x7f, 0xff] {
-            for d in 0u8..16 {
-                assert_eq!(bfp4_to_bf16(d, exp), bfp8_to_bf16(d << 4, exp));
-            }
-            for d in 0u8..4 {
-                assert_eq!(bfp2_to_bf16(d, exp), bfp8_to_bf16(d << 6, exp));
-            }
-        }
-    }
-
-    #[test]
-    fn bf16_widens_exactly_and_truncation_is_the_inverse() {
-        for bits in [0u16, 0x3f80, 0xbf80, 0x7f80, 0xffc0, 0x0001] {
-            assert_eq!(fp32_to_bf16_truncate(bf16_to_fp32(bits)), bits);
-        }
-        assert_eq!(bf16_to_fp32(0x3f80), 1.0f32.to_bits());
-        assert_eq!(bf16_to_fp32(0xc000), (-2.0f32).to_bits());
-    }
-
-    #[test]
-    fn bf16_rounding_and_truncation_differ_where_the_documentation_says_they_may() {
-        // Exactly representable: both modes agree.
-        assert_eq!(fp32_to_bf16_round(1.0f32.to_bits()), 0x3f80);
-        assert_eq!(fp32_to_bf16_truncate(1.0f32.to_bits()), 0x3f80);
-
-        // Just above 1.0, with the dropped bits above half: rounding goes up,
-        // truncation does not. This is why the packer exposes both.
-        let just_above = f32::from_bits(0x3f80_c000); // 1.0 + 3/512
-        assert_eq!(fp32_to_bf16_truncate(just_above.to_bits()), 0x3f80);
-        assert_eq!(fp32_to_bf16_round(just_above.to_bits()), 0x3f81);
-
-        // A tie rounds to even.
-        assert_eq!(fp32_to_bf16_round(0x3f80_8000), 0x3f80, "tie down to even");
-        assert_eq!(fp32_to_bf16_round(0x3f81_8000), 0x3f82, "tie up to even");
-    }
-
-    /// The headline FP16 divergence, as a named test rather than a comment.
-    #[test]
-    fn fp16_exponent_31_is_a_finite_value_not_nan_or_infinity() {
-        // IEEE: +Infinity. Coprocessor: (1 + 0) * 2^16 = 65536.
-        match fp16_to_fp32(0x7c00) {
-            Fp16Reading::NotNanOrInfinity(bits) => {
-                assert_eq!(f32::from_bits(bits), 65536.0);
-            }
-            other => panic!("expected a finite reading, got {other:?}"),
-        }
-        // IEEE: +NaN. Coprocessor: a finite number just above 65536.
-        match fp16_to_fp32(0x7c01) {
-            Fp16Reading::NotNanOrInfinity(bits) => {
-                let v = f32::from_bits(bits);
-                assert!(v.is_finite(), "{v} should be finite on device");
-                assert!(v > 65536.0);
-            }
-            other => panic!("expected a finite reading, got {other:?}"),
-        }
-
-        // Ordinary exponents agree with IEEE exactly.
-        for (bits, expected) in [(0x3c00u16, 1.0f32), (0xc000, -2.0), (0x0000, 0.0)] {
-            match fp16_to_fp32(bits) {
-                Fp16Reading::Agreed(b) => assert_eq!(f32::from_bits(b), expected),
-                other => panic!("{bits:#06x}: expected agreement, got {other:?}"),
-            }
-        }
-
-        // A denormal has no single right answer.
-        assert_eq!(fp16_to_fp32(0x0001), Fp16Reading::ConsumerDependent);
-        assert_eq!(fp16_to_fp32(0x8200), Fp16Reading::ConsumerDependent);
-    }
-
-    #[test]
-    fn encoding_to_fp16_refuses_what_the_device_cannot_mean() {
-        assert_eq!(
-            fp32_to_fp16(f32::NAN.to_bits()),
-            Err(Fp16EncodeError::NoNanEncoding)
-        );
-        assert_eq!(
-            fp32_to_fp16(f32::INFINITY.to_bits()),
-            Err(Fp16EncodeError::NoInfinityEncoding)
-        );
-        assert_eq!(
-            fp32_to_fp16(f32::NEG_INFINITY.to_bits()),
-            Err(Fp16EncodeError::NoInfinityEncoding)
-        );
-        // 2^17 is past the top of the range even using exponent 31.
-        assert_eq!(
-            fp32_to_fp16(131072.0f32.to_bits()),
-            Err(Fp16EncodeError::Overflow)
-        );
-        // Below the smallest normal.
-        assert_eq!(
-            fp32_to_fp16(1e-8f32.to_bits()),
-            Err(Fp16EncodeError::WouldBeDenormal)
-        );
-
-        assert_eq!(fp32_to_fp16(1.0f32.to_bits()), Ok(0x3c00));
-        assert_eq!(fp32_to_fp16((-2.0f32).to_bits()), Ok(0xc000));
-        assert_eq!(fp32_to_fp16(0.0f32.to_bits()), Ok(0x0000));
-        assert_eq!(fp32_to_fp16((-0.0f32).to_bits()), Ok(0x8000));
-        // The extended range the coprocessor reads at exponent 31 is reachable.
-        assert_eq!(fp32_to_fp16(65536.0f32.to_bits()), Ok(0x7c00));
-    }
-
-    /// Every value that round-trips does so exactly, over the whole FP16 domain.
-    #[test]
-    fn fp16_round_trips_exactly_wherever_it_round_trips_at_all() {
-        for bits in 0u32..=0xffff {
-            let bits = bits as u16;
-            let widened = match fp16_to_fp32(bits) {
-                Fp16Reading::Agreed(b) | Fp16Reading::NotNanOrInfinity(b) => b,
-                Fp16Reading::ConsumerDependent => continue,
-            };
-            assert_eq!(
-                fp32_to_fp16(widened),
-                Ok(bits),
-                "{bits:#06x} did not survive the round trip"
-            );
-        }
     }
 }
 

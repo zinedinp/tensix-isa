@@ -20,11 +20,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub use tensix_fw_abi::{dataflow, dm, l1, mailbox, ttinsn};
+pub use tensix_fw_abi::{compact, dataflow, dm, l1, mailbox, ttinsn};
 pub use tensix_insn::{adc, frontend, isa};
 pub use tensix_noc::{arc, dram, eth, noc};
 pub use tensix_numerics::numerics;
-pub use tensix_regs::{cfg, tensix};
+pub use tensix_regs::{cfg, perf, tensix};
 pub use tensix_tile::{format, tile};
 pub use tensix_units::{backend, hazard, matrix, packer, scalar, sfpu, sync, tag_search, unpacker};
 

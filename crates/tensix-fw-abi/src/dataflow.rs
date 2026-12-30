@@ -1,7 +1,7 @@
 //! Shared B-reader / role-stream / NC-writer ownership protocol.
 //!
 //! A streamed program is `[VERSION, batches, capacity, role]` followed by
-//! `[body_address, body_length, 0, 0]` per batch. Body lengths retain the
+//! `[body_address, body_length, gate_at, bound]` per batch (a gate, [`gate`], or `0, 0`). Body lengths retain the
 //! existing loop flag but cannot themselves name streamed programs. Credits
 //! represent contiguous compute-sized batches, with one producer and consumer.
 //! Counter pairs are received/consumed pages, wrapping modulo 2^16; capacities
@@ -12,10 +12,14 @@
 //! B and writes out on NC, one batch a credit. A packet of only transfer
 //! batches has no `LAUNCH` and no `KERNEL_WAIT`.
 
-use crate::{dm, l1, mailbox};
+use crate::{
+    dm::{self, MoverError},
+    l1, mailbox,
+};
 
 pub const STREAMED: u32 = 1 << 30;
-pub const LENGTH_MASK: u32 = !(STREAMED | mailbox::loops::LOOPED | crate::ttinsn::FUSED);
+pub const LENGTH_MASK: u32 =
+    !(STREAMED | mailbox::loops::LOOPED | crate::ttinsn::FUSED | mailbox::params::PARAMED);
 pub const VERSION: u32 = 1;
 pub const STEP_WORDS: u32 = 4;
 
@@ -74,20 +78,42 @@ pub enum NcWait {
 }
 /// Words at [`NC_WAITS`].
 pub const NC_WAIT_WORDS: u64 = 8;
-pub const OUTER_CHUNK: u64 = 0x1_3000;
-const _: () = assert!(OUTER_CHUNK >= dm::nc::STUB_AT + 8);
-const _: () = assert!(OUTER_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES <= dm::LIST);
+pub const OUTER_CHUNK: u64 = 0x13_F800;
+const _: () = assert!(OUTER_CHUNK >= dm::nc::END);
+const _: () = assert!(
+    OUTER_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES <= mailbox::MAILBOX_REGION_END
+);
 /// Where B reads a trace's next [`dm::op::PAIR_CALL`]'s first reader chunk ahead, on
-/// [`dm::TXN_FETCH`], while it runs what comes before the pair: the free L1 between
-/// [`OUTER_CHUNK`] and the list, one chunk.
-pub const AHEAD_CHUNK: u64 = OUTER_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES;
+/// [`dm::TXN_FETCH`], while it runs what comes before the pair: right after `role_t2`'s slot
+/// and before B's list ring.
+pub const AHEAD_CHUNK: u64 = 0x1_3F00;
+const _: () = assert!(AHEAD_CHUNK >= l1::roles::BASE[2] + l1::roles::SLOT);
 const _: () = assert!(AHEAD_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES <= dm::LIST);
 const _: () = assert!(NC_WAITS + NC_WAIT_WORDS * 4 <= mailbox::PROBE_SCRATCH);
 
+/// A core's wait reason ([`WAIT_REASON`]) while it waits for `action` on `stream`: 1 to 4 on the
+/// input, 9 to 12 on the output, 17 to 20 on the transfers.
+pub const fn stream_wait(stream: Stream, action: Action) -> u32 {
+    1 + action.word() + 8 * stream.word()
+}
+
+/// B's wait reason ([`WAIT_REASON`]) while a `RELEASED` entry waits for `which`: 24 to 26.
+pub const fn release_wait(which: Release) -> u32 {
+    24 + which.word()
+}
+
+/// A role's wait reason ([`WAIT_REASON`]) while it waits for the other two to retire a batch.
+pub const RETIRE_WAIT: u32 = 32;
+
 /// A mover's wait reason ([`WAIT_REASON`]) while it waits on a cross-core channel's credit word
-/// (`dm::op::WAIT_CREDIT`). The in-core streams' are 1 to 20, a release's 24 to 26 and a role's
-/// retirement 32.
+/// (`dm::op::WAIT_CREDIT`).
 pub const CREDIT_WAIT: u32 = 40;
+
+/// A mover's wait reason ([`WAIT_REASON`]) while it waits for its multicasts' write
+/// acknowledgements: NC's run of multicasts, or B's last barrier release (`dm::ACK_WAIT` holds what
+/// it waits for). It polls the streams' abort word as a credit wait does, so the host can cancel
+/// it ([`crate::dm::error::ACKS`]).
+pub const ACK_WAIT: u32 = 41;
 
 /// Which credit channel a `CB` entry names (`dm::op::CB` word 1).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -245,15 +271,20 @@ pub const fn reached(counter: u16, target: u16) -> bool {
     counter.wrapping_sub(target) as i16 >= 0
 }
 pub fn program(address: u32, length: u32) -> bool {
-    let (looped, fused) = (mailbox::loops::LOOPED, crate::ttinsn::FUSED);
-    let words = length & !(looped | fused);
+    let (looped, fused, paramed) = (
+        mailbox::loops::LOOPED,
+        crate::ttinsn::FUSED,
+        mailbox::params::PARAMED,
+    );
+    let words = length & !(looped | fused | paramed);
     length & STREAMED == 0
         && length & (looped | fused) != (looped | fused)
-        && address.is_multiple_of(16)
+        && length & (paramed | fused) != (paramed | fused)
+        && address % 16 == 0
         && words <= mailbox::PROGRAM_MAX
         && l1::PROGRAM_CACHE.contains(address as u64, words as u64 * 4)
 }
-pub fn packet_length(header: [u32; 8]) -> Result<usize, u32> {
+pub fn packet_length(header: [u32; 8]) -> Result<usize, MoverError> {
     if header[0] != dm::op::PAIR
         || header[3] == 0
         || header[3] >= 0x8000
@@ -262,13 +293,28 @@ pub fn packet_length(header: [u32; 8]) -> Result<usize, u32> {
         || header[1] == 0
         || header[2] == 0
     {
-        return Err(dm::error::OP);
+        return Err(MoverError::OP);
     }
     let length = 1u64 + header[1] as u64 + header[2] as u64 + header[4] as u64;
     if length > dm::LIST_MAX as u64 {
-        return Err(dm::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     Ok(length as usize)
+}
+
+/// A gated batch is dead when the word read is at least its bound, unsigned: B's
+/// [`dm::op::SKIP_IF`] and a role's gated step ([`gate`]) take the same test.
+pub const fn dead(value: u32, bound: u32) -> bool {
+    value >= bound
+}
+
+/// Whether a streamed step's words 2-3, `[gate_at, bound]`, are a gate a role may take: none
+/// (`0, 0`), or a 4-aligned word inside `l1::LISTED`. A role whose gate reads
+/// [`dead`] skips the step's body only: its stream credits, pops, pushes and retire all run, so
+/// the batch's counts stay the host's. The host places the word in an earlier batch's gather,
+/// which landed before that batch was pushed.
+pub fn gate(gate_at: u32, bound: u32) -> bool {
+    gate_at == 0 && bound == 0 || gate_at % 4 == 0 && l1::LISTED.contains(gate_at as u64, 4)
 }
 
 #[cfg(test)]

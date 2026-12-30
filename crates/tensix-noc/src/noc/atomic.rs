@@ -1,4 +1,4 @@
-//! NoC atomic requests beyond the increment (`BlackholeA0/NoC/Atomics.md`).
+//! NoC atomic requests beyond the increment (`WormholeB0/NoC/Atomics.md`).
 //!
 //! Every form is one `NOC_CMD_AT` request against the L1 of a Tensix or Ethernet
 //! tile (never MMIO, never DRAM), always response-marked, so that the old word
@@ -8,7 +8,7 @@
 //! counter meaningless (`Interrupts.md:19`).
 //!
 //! The `NOC_AT_LEN_BE` layouts are the page's bit diagrams
-//! (`Diagrams/Src/Bits32.lua`, `NOC_AT_LEN_BE_*`), field by field:
+//! (`Diagrams/Src/Bits32.py`, `NOC_AT_LEN_BE_*`), field by field:
 //!
 //! | form | layout (bit ranges are `[low, low + width)`) |
 //! |---|---|
@@ -24,7 +24,9 @@
 //! The compare and set values of CAS are four bits wide, as in the Tensix `ATCAS`
 //! instruction the page compares it to.
 
-use super::niu::{CMD_AT, Endpoint, MMIO_START, RESP_MARKED, STATIC_VC_1, TxnId, initiator::*};
+use super::niu::{
+    CMD_AT, Endpoint, MMIO_START, RESP_MARKED, RequestError, STATIC_VC_1, TxnId, initiator::*,
+};
 
 /// Opcode (`NOC_AT_LEN_BE[12..16]`) of each form.
 mod opcode {
@@ -144,16 +146,6 @@ pub enum AtomicOp {
     /// Add `data` (broadcast across lanes) to the target's 16-byte unit. The
     /// response word is undefined.
     Accumulate { fmt: AccFormat, data: u32 },
-}
-
-/// Why an [`AtomicRequest`] was refused.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum RequestError {
-    /// The target or return address is not a word in L1 (or, for an
-    /// accumulate, not 16-byte aligned).
-    Alignment,
-    /// `int_width` above 31, or a compare or set value above 15.
-    Operand,
 }
 
 /// An atomic against the L1 of another tile, with its response written to this

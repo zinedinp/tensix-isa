@@ -12,6 +12,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod compact;
 pub mod dataflow;
 pub mod dm;
 pub mod l1;

@@ -1,9 +1,9 @@
 //! Fused `.ttinsn` code: a role program as RISC-V code that pushes its Tensix words by
-//! executing them (`docs/completed-plans/ttinsn-push.md`).
+//! executing them (`docs/guide/kernel-fusion.md`).
 //!
 //! A runner pushes a staged program word by word, a load and a store a word (3.31 cycles on
 //! silicon). `.ttinsn` is the same push as one instruction, the Tensix word rotated left two
-//! bits and executed (`PushTensixInstruction.md:21`, 1.19 cycles a word measured): the core
+//! bits and executed (`PushTensixInstruction.md`, 1.19 cycles a word measured): the core
 //! rotates it back and stores it to its push address. A program's block repeats
 //! (`crate::mailbox::loops`) become counted loops, so the code is about as long as the staged
 //! program, not its expansion.
@@ -122,9 +122,9 @@ pub enum Refusal {
 }
 
 /// Write `code`'s fused form to `out`, its block repeats `loops` (`(start, len, count)` as
-/// `crate::mailbox::loops::decode` gives them) as counted loops, walked as the runner walks
-/// them (`tensix_firmware::corpus::Pusher::span`): the earliest repeat first, the longest on a tie.
-/// Returns the words written. What it writes [`validate`] accepts.
+/// `crate::mailbox::loops::decode` gives them) as counted loops, walked as the runner walks them
+/// (`Pusher::span` in `tensix-firmware/src/corpus/pusher.rs`): the earliest repeat first, the longest
+/// on a tie. Returns the words written. What it writes [`validate`] accepts.
 pub fn emit(code: &[u32], loops: &[(u32, u32, u32)], out: &mut [u32]) -> Result<usize, Refusal> {
     let n = code.len() as u32;
     for (k, a) in loops.iter().enumerate() {

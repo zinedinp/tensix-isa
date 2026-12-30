@@ -79,7 +79,7 @@ impl TileFormat {
     /// Datums in a tile: four 16x16 faces, laid out flat (`tensix_kernels::datapath`).
     pub const TILE_DATUMS: u32 = 1024;
     /// A slot's size is a multiple of this: a GDDR read or write needs its L1 and GDDR
-    /// addresses congruent mod 64 (`tensix_noc::dram::ALIGN`), and slots placed end to end
+    /// addresses congruent mod 64 (`crate::dram::ALIGN`), and slots placed end to end
     /// keep that congruence.
     pub const SLOT_ALIGN: usize = 64;
 
@@ -100,7 +100,7 @@ impl TileFormat {
     }
 
     /// The tile's descriptor: 1024 datums in one row (zero `Z` and `W` mean one,
-    /// `UNPACR_Regular.md:70-71`), uncompressed, no digest. The shape alone: the data format
+    /// `UNPACR_Regular.md`), uncompressed, no digest. The shape alone: the data format
     /// fields are the unpack's to set.
     pub const fn descriptor(self) -> TileDescriptor {
         TileDescriptor::zeroed()
@@ -119,13 +119,37 @@ impl TileFormat {
         }
     }
 
-    /// Bytes of one tile's image in L1, header included.
-    pub const fn tile_bytes(self) -> usize {
-        self.image().total_bytes()
+    /// Bytes from the start of a tile's slot to its values: 16 ([`crate::dm::TILE_DATA`]), room for a
+    /// header, or none for a block-float tile, whose values fill whole 64-byte units by themselves.
+    /// No unpacker reads a header: it is a step of the address (`UNPACR_Regular.md`), which
+    /// [`Self::image_at`] takes back.
+    pub const fn data_offset(self) -> u64 {
+        if self.l1.has_exponent_section() {
+            0
+        } else {
+            self.image().header_bytes() as u64
+        }
     }
 
-    /// Bytes a tile takes as a slot: its image rounded up to [`Self::SLOT_ALIGN`]. FP32's
-    /// is `tensix_fw_abi::dm::TILE_SLOT` and BF16's `tensix_fw_abi::dm::BF16_TILE_SLOT`.
+    /// Bytes of a tile's values: its exponents (BFP) and datums.
+    pub const fn data_bytes(self) -> usize {
+        let image = self.image();
+        image.total_bytes() - image.header_bytes()
+    }
+
+    /// Where the image of a tile in the slot at `slot` starts, as an unpacker's base address names it:
+    /// a header before the values, inside the slot or, for a block-float tile, before it.
+    pub const fn image_at(self, slot: u64) -> u64 {
+        slot + self.data_offset() - self.image().header_bytes() as u64
+    }
+
+    /// Bytes of one tile in its slot, from the slot's start to the end of its values.
+    pub const fn tile_bytes(self) -> usize {
+        self.data_offset() as usize + self.data_bytes()
+    }
+
+    /// Bytes a tile takes as a slot: [`Self::tile_bytes`] rounded up to [`Self::SLOT_ALIGN`]. FP32's
+    /// is [`crate::dm::TILE_SLOT`] and BF16's [`crate::dm::BF16_TILE_SLOT`].
     pub const fn slot_bytes(self) -> u64 {
         self.tile_bytes().next_multiple_of(Self::SLOT_ALIGN) as u64
     }
@@ -175,11 +199,11 @@ impl TileFormat {
     /// 1,024 datums (a block-float tile's exponent section with them), its rows then reached
     /// through the RWCs, instead of a face at a time. Each `true` is measured on silicon, bit for
     /// bit against the face order:
-    /// - FP32 as TF32, into either `Src`, and BF16 into `SrcA` (`docs/plans/prefill-operand-reuse.md`
-    ///   P4, card 1);
+    /// - FP32 as TF32, into either `Src`, and BF16 into `SrcA` (`docs/guide/matmul.md`,
+    ///   measured on card 1);
     /// - BFP8, BFP4 and BFP2 into `SrcA`, hypothesis H7 of `docs/learnings/dataflow-compiler.md`
     ///   (`step239`, ttsim and card 0 `1793160473`);
-    /// - BF16, BFP8, BFP4 and BFP2 into `SrcB` (a packed `A`, roadmap W1), the whole tile or its
+    /// - BF16, BFP8, BFP4 and BFP2 into `SrcB` (a packed `A`), the whole tile or its
     ///   first face row alone (`step241::whole_tile_orders_give_every_packed_a_its_bits` and its
     ///   control, `probe_pair_src_rows`; ttsim, and card 0 `1794328961`-`1794328978`).
     ///
@@ -274,15 +298,14 @@ pub const fn full_precision_phases(
 mod tests {
     use super::*;
 
-    /// The stack's slot constants are this descriptor's, and the BFP slots are the sizes
-    /// `tensix_kernels::bfp` has used (1104 / 592 / 336-byte images in 1152 / 640 / 384).
+    /// The stack's slot constants are this descriptor's, and a BFP slot is its tile's values alone.
     #[test]
     fn slots_are_the_images_rounded_to_64() {
         assert_eq!(TileFormat::FP32.tile_bytes(), 16 + 4096);
         for (f, image, slot) in [
-            (TileFormat::BFP8, 1104, 1152),
-            (TileFormat::BFP4, 592, 640),
-            (TileFormat::BFP2, 336, 384),
+            (TileFormat::BFP8, 1088, 1088),
+            (TileFormat::BFP4, 576, 576),
+            (TileFormat::BFP2, 320, 320),
         ] {
             assert_eq!(f.tile_bytes(), image, "{f:?}");
             assert_eq!(f.slot_bytes(), slot, "{f:?}");

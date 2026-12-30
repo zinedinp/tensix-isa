@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arc;
+mod codes;
 pub mod dram;
 pub mod eth;
 pub mod noc;

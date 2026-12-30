@@ -1,12 +1,10 @@
 //! Checked packer configuration for the optional pipeline stages that act on
 //! datums read from `Dst`: ReLU and edge masking.
 //!
-//! Source: `WormholeB0/TensixTile/TensixCoprocessor/Packers/{ReLU,EdgeMasking}.md`.
-//! Blackhole's own `PACR.md` is "basic" and says nothing about either stage, so
-//! everything here is **UNVERIFIED on Blackhole** until a silicon gate has run
-//! (`step112_packer_relu_edge`'s silicon arms). The configuration *fields* are
-//! Blackhole's (`cfg_defines.h`, `cfg::generated`); only their behaviour is
-//! borrowed. Two layout differences from the Wormhole page are worth knowing:
+//! Source: `TensixTile/TensixCoprocessor/Packers/{ReLU,EdgeMasking}.md`.
+//! Both pages describe Blackhole, and `step112_packer_relu_edge` holds the chip to
+//! them. The configuration *fields* are Blackhole's (`cfg_defines.h`,
+//! `cfg::generated`). Two points of their layout are worth knowing:
 //! `STACC_RELU_ApplyRelu` is four bits wide on Blackhole where the page's model
 //! reads `& 3`, so this API only ever writes 0..=3, and `PCK_EDGE_OFFSET_SEC*`
 //! share words 24..27 with the mode and row-set-select fields, so edge masking
@@ -63,6 +61,25 @@ pub enum PackModeError {
     },
     Encode(EncodeError),
 }
+
+impl core::fmt::Display for PackModeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            PackModeError::NegativeThreshold { bits } => {
+                write!(f, "ReLU threshold {bits:#06x} has its sign bit set")
+            }
+            PackModeError::NanThreshold { bits } => {
+                write!(f, "ReLU threshold {bits:#06x} is a NaN")
+            }
+            PackModeError::SetOutOfRange { what, value } => {
+                write!(f, "{what} {value} is not in 0..4")
+            }
+            PackModeError::Encode(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl core::error::Error for PackModeError {}
 
 impl From<EncodeError> for PackModeError {
     fn from(e: EncodeError) -> Self {

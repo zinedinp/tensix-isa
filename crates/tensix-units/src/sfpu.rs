@@ -1,7 +1,7 @@
 //! Vector Unit (SFPU) instruction encoding, with the hazards the hardware imposes.
 //!
 //! The encodings themselves are generated — see [`crate::isa`], which turns
-//! `Diagrams/Src/Bits32.lua` into a table and a `const fn` per instruction. What is
+//! `Diagrams/Src/Bits32.py` into a table and a `const fn` per instruction. What is
 //! here is the layer above: the rules the specification states about *using* these
 //! instructions, which the bits alone do not express.
 //!
@@ -15,8 +15,8 @@
 
 pub mod load_macro;
 
+use crate::isa;
 use crate::isa::generated::encode;
-use crate::isa::{self};
 use crate::tensix;
 
 pub use crate::isa::Instruction;
@@ -41,7 +41,7 @@ pub mod loadi_mode {
 /// `SFPLOAD` / `SFPSTORE` `Mod0` data-type modes.
 ///
 /// One table, because both instructions use it and Blackhole documents the two
-/// `#define` blocks identically (`SFPLOAD.md:144-159`, `SFPSTORE.md:138-153`).
+/// `#define` blocks identically (`SFPLOAD.md`, `SFPSTORE.md`).
 /// Which conversion each mode performs differs by direction — `SFPLOAD`'s
 /// `MOD0_FMT_BF16` widens `Dst`'s BF16 to FP32, `SFPSTORE`'s narrows FP32 to BF16 —
 /// but the *numbering* is shared, so duplicating it would be two places to get
@@ -169,39 +169,15 @@ impl ConfigLReg {
 /// below refuse it instead.
 pub const MAX_WRITABLE_LREG: u32 = 7;
 
+/// Why a Vector Unit instruction was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeError {
     /// A destination register that the instruction cannot write.
     UnwritableDestination { vd: u32 },
     /// A register index outside 0..=15.
     BadRegister { index: u32 },
-    /// A field value too large for its bit width.
-    FieldTooLarge {
-        name: &'static str,
-        value: u32,
-        bits: u32,
-    },
-    /// `SFPMUL` used with `VC != 9`.
-    MulWithoutZero { vc: u32 },
-}
-
-impl EncodeError {
-    /// Translate the generated layer's refusal, which knows the field but not what
-    /// the field is for.
-    const fn from_isa(e: isa::EncodeError) -> Self {
-        match e {
-            isa::EncodeError::FieldTooLarge {
-                field,
-                value,
-                width,
-                ..
-            } => EncodeError::FieldTooLarge {
-                name: field,
-                value,
-                bits: width as u32,
-            },
-        }
-    }
+    /// A value too large for its field.
+    Field(isa::EncodeError),
 }
 
 impl core::fmt::Display for EncodeError {
@@ -215,17 +191,12 @@ impl core::fmt::Display for EncodeError {
             EncodeError::BadRegister { index } => {
                 write!(f, "LReg index {index} is outside 0..=15")
             }
-            EncodeError::FieldTooLarge { name, value, bits } => {
-                write!(f, "{name} = {value} does not fit in {bits} bits")
-            }
-            EncodeError::MulWithoutZero { vc } => write!(
-                f,
-                "SFPMUL requires VC == {LREG_ZERO} (the constant +0), got {vc}; \
-                 use SFPMAD for a genuine three-operand multiply-add"
-            ),
+            EncodeError::Field(e) => write!(f, "{e}"),
         }
     }
 }
+
+impl core::error::Error for EncodeError {}
 
 const fn check_reg(index: u32) -> Result<(), EncodeError> {
     if index < 16 {
@@ -242,7 +213,7 @@ pub const fn loadi(vd: u32, mode: u32, imm16: u32) -> Result<Instruction, Encode
     }
     match encode::sfploadi(vd, mode, imm16) {
         Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::from_isa(e)),
+        Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
@@ -313,7 +284,7 @@ pub const fn mad(
     };
     match encoded {
         Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::from_isa(e)),
+        Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
@@ -332,9 +303,9 @@ pub const fn nop() -> Instruction {
 /// lane *n* lands at `Dst[n / 8][(n & 7) * 2]` — rows 0..=3, even columns.
 ///
 /// This is the Blackhole encoding, with `AddrMod` three bits wide at bit 13 rather
-/// than Wormhole's two at bit 14. That is no longer a fact to remember: the two are
-/// separate entries in the generated table, and the Wormhole one is only reachable
-/// as `isa::generated::defs::wormhole::SFPSTORE`.
+/// than Wormhole's two at bit 14. The two are separate entries in the generated
+/// table, and the Wormhole one is only reachable as
+/// `isa::generated::defs::wormhole::SFPSTORE`.
 pub const fn store(
     vd: u32,
     format: u32,
@@ -346,7 +317,7 @@ pub const fn store(
     }
     match encode::sfpstore(vd, format, addr_mod, imm10) {
         Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::from_isa(e)),
+        Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
@@ -373,7 +344,7 @@ pub const fn store(
 /// Reading a `Dst` row whose `DstRowValid` is false is `UndefinedBehavior`
 /// (`ZEROACC.md`), and nothing here can check that: `Dst` has no power-on reset
 /// value, so a program that loads before anything has written must scrub first
-/// (`Dst.md:15` wants an `SFPSTORE` sweep, not merely a `ZEROACC`).
+/// (`Dst.md` wants an `SFPSTORE` sweep, not merely a `ZEROACC`).
 pub const fn load(
     vd: u32,
     format: u32,
@@ -388,7 +359,7 @@ pub const fn load(
     }
     match encode::sfpload(vd, format, addr_mod, imm10) {
         Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::from_isa(e)),
+        Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
@@ -584,21 +555,13 @@ mod tests {
 
     #[test]
     fn oversized_fields_are_refused() {
-        assert!(matches!(
-            loadi(0, loadi_mode::UPPER, 0x1_0000),
-            Err(EncodeError::FieldTooLarge { name: "Imm16", .. })
-        ));
-        assert!(matches!(
-            store(0, store_format::FP32, 0, 0x400),
-            Err(EncodeError::FieldTooLarge { name: "Imm10", .. })
-        ));
-        assert!(matches!(
-            store(0, store_format::FP32, 8, 0),
-            Err(EncodeError::FieldTooLarge {
-                name: "AddrMod",
-                ..
-            })
-        ));
+        let refused = |r: Result<Instruction, EncodeError>| match r {
+            Err(EncodeError::Field(isa::EncodeError::FieldTooLarge { field, .. })) => field,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(loadi(0, loadi_mode::UPPER, 0x1_0000)), "Imm16");
+        assert_eq!(refused(store(0, store_format::FP32, 0, 0x400)), "Imm10");
+        assert_eq!(refused(store(0, store_format::FP32, 8, 0)), "AddrMod");
     }
 
     #[test]
@@ -615,7 +578,7 @@ mod tests {
 
     #[test]
     fn ttinsn_is_a_two_bit_left_rotation() {
-        // PushTensixInstruction.md:21. The rotation moves the top two bits into
+        // PushTensixInstruction.md. The rotation moves the top two bits into
         // the low two, which is why the form is only valid below 0xC000_0000: the
         // low two bits must not both be set.
         let i = loadi(0, loadi_mode::UPPER, 0x4040).unwrap();
@@ -649,17 +612,14 @@ mod tests {
         }
     }
 
-    /// This predicate used to return `true` for every instruction the module could
-    /// encode, which made it a comment with a function signature. It can answer the
-    /// real question now, because an [`Instruction`] carries its definition and its
-    /// operands — so the four mode-dependent cases in `SFPMAD.md`'s list can be
-    /// decided rather than assumed.
+    /// An [`Instruction`] carries its definition and its operands, so the four
+    /// mode-dependent cases in `SFPMAD.md`'s list are decided rather than assumed.
     #[test]
     fn the_cases_automatic_stalling_misses_are_the_documented_ones() {
         use crate::isa::generated::encode;
 
         // Nothing this module's own wrappers emit is on the list, which is why the
-        // step 4 firmware pushes SFPMUL straight into SFPSTORE with no SFPNOP.
+        // firmware pushes SFPMUL straight into SFPSTORE with no SFPNOP.
         assert!(
             store(2, store_format::FP32, 0, 0)
                 .unwrap()

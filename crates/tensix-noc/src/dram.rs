@@ -2,10 +2,9 @@
 //! them.
 //!
 //! A p150 exposes 32 GiB as eight 4 GiB channels, each on three NoC endpoints
-//! that alias one memory (`BlackholeA0/README.md:5,21`). Phase 9 keeps tensors
-//! there, so this is where the row-35 lesson applies next: a channel that is
-//! fused off or failed training must not be nameable, and nothing here can be
-//! obtained except from the chip's own answer.
+//! that alias one memory (`BlackholeA0/README.md`). Tensors live there. A
+//! channel that is fused off or failed training must not be nameable, so
+//! nothing here can be obtained except from the chip's own answer.
 
 use crate::noc::niu::Niu;
 use crate::noc::{Noc0, NocCoord};
@@ -30,12 +29,10 @@ pub const CHANNEL_BYTES: u64 = 0xFF00_0000;
 
 /// DRAM-to-L1 NoC reads need source and destination congruent mod 64.
 ///
-/// Wormhole's table says 32 (`WormholeB0/NoC/Alignment.md:18`), and Blackhole's
-/// `NoC/MemoryMap.md:106` links an `Alignment.md` that its tree does not have.
-/// ttsim refuses a read congruent mod 32 but not 64 as `UndefinedBehavior`
+/// `WormholeB0/NoC/Alignment.md`, which covers both chips, says so ("On Blackhole,
+/// they must be congruent mod 64"; Wormhole's rule is 32). ttsim refuses a read congruent mod 32 but not 64 as `UndefinedBehavior`
 /// (`probe_dram::which_congruence_ttsim_demands_of_a_dram_read`, divergence row
-/// 64), which fits Blackhole's 512-bit flits against Wormhole's 256. The
-/// stricter rule is followed on both targets. L1-to-DRAM writes need C16.
+/// 64). L1-to-DRAM writes need C16.
 pub const ALIGN: u64 = 64;
 
 /// One channel's training state, two bits of `GDDR_STATUS` (ARC tag 22).
@@ -73,6 +70,22 @@ pub enum DramError {
     /// rather than guessed. p100 boards are the case.
     Harvested { enabled: u32 },
 }
+
+impl core::fmt::Display for DramError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            DramError::UnknownChannels { enabled } => {
+                write!(f, "ENABLED_GDDR {enabled:#x} names channels above 7")
+            }
+            DramError::Harvested { enabled } => write!(
+                f,
+                "ENABLED_GDDR {enabled:#x} has a channel fused off, whose numbering is not known"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for DramError {}
 
 /// The DRAM channels of one chip that are present, trained and BIST-clean.
 ///
@@ -198,7 +211,7 @@ impl DramChannel {
     /// Each endpoint belongs to one NoC. Blackhole's DRAM endpoint arbiter
     /// drops requests from one NoC when both NoCs issue back to back to the
     /// same endpoint (tt-metal SYS-1419): on card 0 it hung the chip
-    /// (`silicon_bench_memory::gddr_aggregate_nocs`, 2026-10-02, tiles on
+    /// (`silicon_bench_memory::gddr_aggregate_nocs`, tiles on
     /// both NoCs sharing ports). NoC #1 owns [`DramChannel::noc1_port`]; NoC
     /// #0 owns the other two, which include [`DramChannel::cmfw_port`] -- so
     /// CMFW's endpoint never sees NoC #1.

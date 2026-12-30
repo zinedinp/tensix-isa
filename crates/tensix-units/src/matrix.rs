@@ -5,7 +5,7 @@
 //! and the Matrix Unit each keep their *own* pointer to the bank they are using,
 //! and the two pointers only move when an instruction says so: an `UNPACR` with
 //! `FlipSrc` hands the unpacker's bank to the Matrix Unit and moves the unpacker
-//! on (`UNPACR_Regular.md:468-474`); an `MVMUL` or `SETRWC` with `FlipSrcA`/`B`
+//! on (`UNPACR_Regular.md:762-771`); an `MVMUL` or `SETRWC` with `FlipSrcA`/`B`
 //! hands the Matrix Unit's bank back and moves *it* on (`MVMUL.md`, `SETRWC.md`);
 //! checked non-reset `CLEARDVALID` releases do the same (`CLEARDVALID.md`).
 //! Clearing and shifting data do not move the pointers, and the hardware waits -- rather than faults -- on a
@@ -13,11 +13,12 @@
 //!
 //! So the failure modes are not faults. They are a deadlock (waiting on a bank
 //! nobody will hand over) or, worse, the two pointers drifting apart so that the
-//! Matrix Unit reads a bank the unpacker is no longer writing. The Phase 6 probes
-//! hit exactly that by accident: an `UNPACR` with `FlipSrc`, then a `MOVA2D`
-//! (which does not flip), then a second `UNPACR` -- which wrote bank 1 while the
-//! move read bank 0 again, and returned the first run's data with no diagnostic
-//! (`probe_src.rs`, `a_corrupted_datum_moves_exactly_one_src_element`).
+//! Matrix Unit reads a bank the unpacker is no longer writing. It takes no more
+//! than an `UNPACR` with `FlipSrc`, then a `MOVA2D` (which does not flip), then a
+//! second `UNPACR` -- which wrote bank 1 while the move read bank 0 again, and
+//! returned the first run's data with no diagnostic
+//! (`probe_src.rs`,
+//! `a_corrupted_datum_moves_exactly_one_src_element`).
 //!
 //! # The discipline this enforces
 //!
@@ -34,19 +35,19 @@
 //!   `SrcA`), and a flipping one releases it back to [`Empty`].
 //!
 //! This is stricter than the hardware -- double-buffering, where the unpacker fills
-//! bank 1 while the Matrix Unit reads bank 0, is legal and is Phase 9's reason to
-//! exist -- but it is the discipline in which a bank mix-up cannot be written, and
-//! relaxing it later means adding states, not removing checks.
+//! bank 1 while the Matrix Unit reads bank 0, is legal -- but it is the discipline
+//! in which a bank mix-up cannot be written, and relaxing it means adding states,
+//! not removing checks.
 //!
 //! # `UnpackToDst` and `SrcA`
 //!
-//! `UnpackToDst` leaves `SrcA[Bank]` as `UnpredictableValue` (`UNPACR_Regular.md:441`),
+//! `UnpackToDst` leaves `SrcA[Bank]` as `UnpredictableValue` (`UNPACR_Regular.md`),
 //! where `Bank` is the unpacker's current bank. It waits for that bank to be the
 //! unpackers' first, so it cannot clobber data the Matrix Unit holds -- but it
 //! *does* destroy rows staged by a non-flipping `UNPACR` still waiting for the rest
 //! of their operand. So [`Banks::unpack_to_dst`] requires `SrcA` to be [`Empty`],
-//! which is what makes the two unpack modes mutually exclusive, as the checklist
-//! asks.
+//! which is what makes the two unpack modes mutually exclusive, as they must
+//! be.
 //!
 //! # What is deliberately absent
 //!
@@ -74,7 +75,7 @@ pub mod debug;
 
 use core::marker::PhantomData;
 
-use crate::isa::generated::{defs, encode};
+use crate::isa::generated::encode;
 use crate::isa::{EncodeError, Instruction};
 
 /// Reset all four packer exponent histograms and their maximum-exponent state.
@@ -83,12 +84,6 @@ use crate::isa::{EncodeError, Instruction};
 pub fn clear_exponent_history() -> Instruction {
     encode::clrexphist().expect("CLREXPHIST has no operands")
 }
-
-/// `UNPACR` bit 0: claimed by no field in the specification, and required.
-///
-/// ttsim calls it `last` and refuses the instruction without it (`tensix_unpacr:
-/// last=0`); `docs/learnings/ttsim-divergence.md` row F.
-pub const UNPACR_LAST: u32 = 1;
 
 /// The unpacker owns the operand's current bank, and nothing is staged in it.
 #[derive(Debug)]
@@ -123,14 +118,9 @@ impl Banks<Empty, Empty> {
 }
 
 fn unpacr(which: u32, flip: bool, base: encode::UnpacrRegular) -> Result<Instruction, EncodeError> {
-    let i = base
-        .which_unpacker(which)
+    base.which_unpacker(which)
         .flip_src(u32::from(flip))
-        .encode()?;
-    Ok(Instruction::new(
-        i.word() | UNPACR_LAST,
-        &defs::UNPACR_Regular,
-    ))
+        .encode()
 }
 
 fn mvmul(flip_a: bool, flip_b: bool, base: encode::Mvmul) -> Result<Instruction, EncodeError> {
@@ -192,7 +182,8 @@ impl<A: UnpackerOwned, B> Banks<A, B> {
     /// issuing roles through semaphores. Neither bank pointer moves.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_a(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.zerosrc_unpacker_a();
     /// ```
@@ -215,7 +206,8 @@ impl<A, B: UnpackerOwned> Banks<A, B> {
     /// Sequenced current-bank zero on unpacker 1; staged rows are discarded.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_b(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.unpacr_nop_zerosrc_b();
     /// ```
@@ -227,7 +219,8 @@ impl<A: UnpackerOwned, B: UnpackerOwned> Banks<A, B> {
     /// Clear both operands' current unpacker banks, not both physical banks.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_b(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.zerosrc_unpacker_both();
     /// ```
@@ -255,7 +248,8 @@ impl<A> Banks<A, Loaded> {
     /// Clear the current matrix-owned B bank without releasing it.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.zerosrc_matrix_b();
     /// ```
@@ -289,7 +283,8 @@ impl Banks<Loaded, Loaded> {
     /// Clear both current matrix banks, preserving both ownership claims.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let (_, b) = b.unpack_b(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.zerosrc_matrix_both();
@@ -300,7 +295,8 @@ impl Banks<Loaded, Loaded> {
     /// Release and advance both matrix bank pointers.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_a(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.cleardvalid_both();
     /// ```
@@ -322,7 +318,7 @@ impl<B> Banks<Empty, B> {
     /// Unpack a whole `SrcA` operand and hand it to the Matrix Unit.
     ///
     /// `base` carries the ADC increments and context fields; `WhichUnpacker`,
-    /// `FlipSrc` and bit 0 are set here.
+    /// `FlipSrc` is set here.
     pub fn unpack_a(
         self,
         base: encode::UnpacrRegular,
@@ -353,8 +349,9 @@ impl<B> Banks<Empty, B> {
 }
 
 impl<B> Banks<Filling, B> {
-    /// Experimental Blackhole sequence: encoding retains WormholeOnly provenance
-    /// until the isolated silicon gates pass. ttsim refuses this form.
+    /// The encoding is a measured one (`UNPACR_NOP_SETDVALID_BH`). `UNPACR_NOP.md`
+    /// describes the form for Blackhole as it was measured, and calls it
+    /// `UnsupportedFunctionality`; ttsim refuses it.
     ///
     /// Publish staged A without reading more datums. Drain unpacker 0, wait
     /// for current-bank ownership, then hand over and reset its source row.
@@ -371,13 +368,15 @@ impl<B> Banks<Filling, B> {
     /// let _ = Banks::after_reset().handover_a();
     /// ```
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let (_, b) = b.handover_a().unwrap();
     /// let _ = b.handover_a();
     /// ```
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let (_, b) = b.zerosrc_unpacker_a().unwrap();
     /// let _ = b.handover_a();
@@ -433,13 +432,15 @@ impl<A> Banks<A, Filling> {
     /// let _ = Banks::after_reset().handover_b();
     /// ```
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let (_, b) = b.handover_b().unwrap();
     /// let _ = b.handover_b();
     /// ```
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let (_, b) = b.unpacr_nop_zerosrc_b().unwrap();
     /// let _ = b.handover_b();
@@ -467,7 +468,8 @@ impl<A> Banks<A, Filling> {
 /// ELW consumers require both loaded banks and release ownership in their types.
 ///
 /// ```compile_fail
-/// use tensix_isa::{matrix::{Banks,SrcBroadcast},isa::generated::encode::Elwadd};
+/// use tensix_units::matrix::{Banks,SrcBroadcast};
+/// use tensix_insn::isa::generated::encode::Elwadd;
 /// let _ = Banks::after_reset().elwadd(Elwadd::ZERO,SrcBroadcast::None);
 /// ```
 pub use crate::numerics::SrcBroadcast;
@@ -564,14 +566,16 @@ impl Banks<Loaded, Loaded> {
     /// Copy one or four aligned SrcB rows to SrcA, retaining both banks.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_a(encode::UnpacrRegular::ZERO).unwrap();
     /// let (_, b) = b.unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.movb2a(0, 0, true, 0);
     /// ```
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let (_, b) = b.unpack_b(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.movb2a(0, 0, true, 0);
@@ -642,14 +646,16 @@ impl<B> Banks<Loaded, B> {
     /// Copy one or four aligned Dst rows to SrcA, retaining ownership.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.movd2a(encode::Movd2A::ZERO);
     /// ```
     /// The measured encoder checks row and modifier field widths.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let _ = Banks::after_reset().movd2a(encode::Movd2A::ZERO);
     /// ```
     pub fn movd2a(self, base: encode::Movd2A) -> Result<(Instruction, Self), EncodeError> {
@@ -672,13 +678,15 @@ impl<A> Banks<A, Loaded> {
     /// Copy one or four aligned Dst rows to SrcB, retaining ownership.
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let (_, b) = Banks::after_reset().unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
     /// let _ = b.movd2b(encode::Movd2B::ZERO);
     /// ```
     ///
     /// ```compile_fail
-    /// use tensix_isa::{matrix::Banks, isa::generated::encode};
+    /// use tensix_units::matrix::Banks;
+    /// use tensix_insn::isa::generated::encode;
     /// let _ = Banks::after_reset().movd2b(encode::Movd2B::ZERO);
     /// ```
     pub fn movd2b(self, base: encode::Movd2B) -> Result<(Instruction, Self), EncodeError> {
@@ -687,8 +695,7 @@ impl<A> Banks<A, Loaded> {
 
     /// Transpose the aligned 16x16 block in SrcB rows 16..32, keeping
     /// ownership. This moves reduced-precision Src datums, not F32 words.
-    /// Blackhole silicon validation is pending; the encoding retains its
-    /// Wormhole-only provenance until measured on both cards.
+    /// The page describes both chips (`TRNSPSRCB.md`).
     ///
     /// ```compile_fail
     /// use tensix_units::matrix::Banks;
@@ -791,13 +798,13 @@ mod tests {
             .unpack_a(encode::UnpacrRegular::ZERO)
             .unwrap();
         let flip = encode::UnpacrRegular::ZERO.flip_src(1).encode().unwrap();
-        assert_eq!(i.word(), flip.word() | UNPACR_LAST);
+        assert_eq!(i.word(), flip.word());
         let (i, _) = b.unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
         let one = encode::UnpacrRegular::ZERO
             .which_unpacker(1)
             .encode()
             .unwrap();
-        assert_eq!(i.word(), one.word() | UNPACR_LAST);
+        assert_eq!(i.word(), one.word());
     }
 
     #[test]
@@ -851,7 +858,7 @@ mod tests {
         let (i, _) = Banks::after_reset().unpack_a_partial(base).unwrap();
         assert_eq!(
             i.word(),
-            encode::UnpacrRegular::ZERO.encode().unwrap().word() | UNPACR_LAST
+            encode::UnpacrRegular::ZERO.encode().unwrap().word()
         );
     }
 }
@@ -871,7 +878,7 @@ pub mod moves {
     /// Blackhole row arguments plus RWC/base offsets. Only the read side
     /// aligns a four-row block; the Src write side wraps without alignment.
     /// Step97 on both cards corrects the pinned model's write-side alignment
-    /// (see the step97 addendum in docs/learnings/ttsim-divergence.md).
+    /// (see docs/learnings/ttsim-divergence.md, row 123).
     pub const fn rows(dst: u32, src: u32, four: bool) -> (usize, usize, usize) {
         if four {
             ((dst & 0x3fc) as usize, (src & 0x3f) as usize, 4)

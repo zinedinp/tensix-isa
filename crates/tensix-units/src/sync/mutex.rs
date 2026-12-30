@@ -1,6 +1,6 @@
 //! Tensix mutexes: `ATGETM` and `ATRELM` (Sync Unit).
 //!
-//! `BlackholeA0/TensixTile/TensixCoprocessor/{ATGETM,ATRELM,SyncUnit}.md`.
+//! `TensixTile/TensixCoprocessor/{ATGETM,ATRELM,SyncUnit}.md`.
 //! These are mutexes of the *Sync Unit*, shared by the three Tensix threads of
 //! one tile. They are not words in L1 and no RISC-V core can read or change
 //! them: the only way to take or drop one is a Tensix instruction issued by the
@@ -105,6 +105,32 @@ pub enum ScopeError {
     /// An `ATGETM`/`ATRELM` word whose index is not a Blackhole mutex.
     BadIndex { index: u32, at: usize },
 }
+
+impl core::fmt::Display for ScopeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ScopeError::AlreadyHeld { mutex, at } => write!(
+                f,
+                "instruction {at} acquires mutex {}, which the thread holds",
+                mutex.index()
+            ),
+            ScopeError::NotHeld { mutex, at } => write!(
+                f,
+                "instruction {at} releases mutex {}, which the thread does not hold",
+                mutex.index()
+            ),
+            ScopeError::HeldAtEnd { mutex } => {
+                write!(f, "the program ends holding mutex {}", mutex.index())
+            }
+            ScopeError::BadIndex { index, at } => write!(
+                f,
+                "instruction {at} names mutex {index}, which does not exist"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ScopeError {}
 
 /// Check one thread's program for balanced, non-nested-on-itself mutex use:
 /// every `ATGETM` is of a mutex the thread does not hold, every `ATRELM` of one

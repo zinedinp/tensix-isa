@@ -5,11 +5,11 @@
 # The ISA specification. `cargo xtask fetch-spec` fetches it into
 # vendor/tt-isa-documentation; `TT_ISA_DOCS` names a local checkout instead.
 repo = "https://github.com/tenstorrent/tt-isa-documentation"
-rev  = "f848eb668c2aeae742a88a49a86157e24a0a20c6"
+rev  = "9471ccb11ff2f86965ea88cc9ea4aa0da29690bd"
 # SHA-256 over the contents of the files the generator reads (Diagrams/Src/Bits32.lua,
 # every page under the two TensixCoprocessor trees, the two NoC/Atomics.md,
 # Miscellaneous/FMA/fma.c) as (path, length, bytes) in sorted path order.
-content_sha256 = "218cc3281f0216070c2586db23cc747b3ba3ae0b23de81114cbd15820abbfc30"
+content_sha256 = "eb8ee1cb4dbdec770a17e94d81a8e2cbc12c5274a6ff84f5e7c8b8f0adbb02a2"
 
 [tt-metal]
 # cfg_defines.h, the 820 backend-configuration fields. `cargo xtask gen-cfg`

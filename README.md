@@ -12,12 +12,12 @@ the layer, `#![forbid(unsafe_code)]`; every crate builds for the host and for
 | Crate | Modules | Contents |
 |---|---|---|
 | `tensix-insn` | `isa`, `adc`, `frontend` | Instruction encoders generated from the ISA specification, each with its provenance; address counters; MOP expander and replay |
-| `tensix-regs` | `tensix`, `cfg` | Tile memory map, baby RISC-V cores, soft reset; the 820 configuration-register fields from `cfg_defines.h` |
+| `tensix-regs` | `tensix`, `cfg`, `perf` | Performance counters; tile memory map, baby RISC-V cores, soft reset; the 820 configuration-register fields from `cfg_defines.h` |
 | `tensix-noc` | `noc`, `dram`, `arc`, `eth` | NoC coordinates per NoC, NIU registers, atomics, multicast; GDDR6 channels; ARC telemetry; Ethernet tiles |
 | `tensix-numerics` | `numerics` | `fma_bh` (port of the specification's `fma.c`), SFPU and stochastic rounding models |
 | `tensix-tile` | `tile`, `format` | Tile layout in L1, datum formats, BFP8/4/2 sizes and decoding |
 | `tensix-units` | `backend`, `sfpu`, `matrix`, `packer`, `unpacker`, `sync`, `scalar`, `hazard`, `tag_search` | Checked builders for the Tensix units; hazard checker |
-| `tensix-fw-abi` | `l1`, `mailbox`, `dm`, `dataflow`, `ttinsn` | L1 region map, mailboxes, data-mover descriptors and records; host and firmware share one version |
+| `tensix-fw-abi` | `l1`, `mailbox`, `dm`, `dataflow`, `compact`, `ttinsn` | L1 region map, mailboxes, data-mover descriptors and records; host and firmware share one version |
 | `tensix-layout` | – | Host tilization of strided tensors and back (`std`) |
 | `tensix-isa` | all of the above | The layer in one crate |
 

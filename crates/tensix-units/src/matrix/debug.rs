@@ -8,8 +8,8 @@
 //!
 //! `MOVDBGA2D` is `MOVA2D` without the wait for
 //! `SrcA[MatrixUnit.SrcABank].AllowedClient == MatrixUnit`
-//! (`WormholeB0/.../MOVDBGA2D.md`; Blackhole has no page, only the measured
-//! `AddrMod` position, `MOVDBGA2D_BH`). Its value is that it can read a bank the
+//! (`MOVDBGA2D.md`, which calls it `UnsupportedFunctionality` and gives
+//! Blackhole's `AddrMod` position, `MOVDBGA2D_BH`, as it was measured here). Its value is that it can read a bank the
 //! unpacker still owns -- staged rows that were never handed over -- where
 //! `MOVA2D` would wait forever. The price is that the hardware no longer
 //! orders the read against the unpacker, so this module does it:
@@ -45,8 +45,8 @@
 //! "There is a one-slot operand cache between `SrcB` and the Matrix Unit. This
 //! instruction will forcibly invalidate the cache. It should only be required if
 //! there are hardware bugs in the cache invalidation logic"
-//! (`WormholeB0/.../GATESRCRST.md`; `UNVERIFIED` on Blackhole: the encoding is a
-//! Wormhole page's, and the page defines no observable cache state). The helper
+//! (`GATESRCRST.md`; the page covers Blackhole, where the instruction waits for
+//! `SrcB` as a reader does, and defines no observable cache state). The helper
 //! [`invalidate_src_b_cache`] only encodes. Whether it *does* anything is the
 //! open question; [`src_b_cache_probe`] is the controlled experiment, with a
 //! pre-declared decision rule on [`CacheOutcome`].
@@ -96,10 +96,12 @@ impl core::fmt::Display for DebugError {
             } => write!(f, "MOVDBGA2D {which} row {value}: {reason}"),
             DebugError::Format(why) => write!(f, "MOVDBGA2D format: {why}"),
             DebugError::Encode(e) => write!(f, "{e}"),
-            DebugError::Config(e) => write!(f, "{e:?}"),
+            DebugError::Config(e) => write!(f, "{e}"),
         }
     }
 }
+
+impl core::error::Error for DebugError {}
 
 /// What `SrcA` holds, by the data-format code the unpacker and the
 /// `ALU_FORMAT_SPEC_REG_SrcA_val` field use.
@@ -274,7 +276,7 @@ impl AddrModTable {
     }
 
     /// Entries 4..8 copy entries 0..4, so an index shifted up by four (the
-    /// Wormhole page's `ExtraAddrModBit`) lands on the same increments.
+    /// Wormhole's `ExtraAddrModBit`) lands on the same increments.
     pub const fn mirrored(mut self) -> Self {
         let mut i = 0;
         while i < 4 {
@@ -463,7 +465,7 @@ impl<A: DebugReadable, B> Banks<A, B> {
     }
 }
 
-/// `GATESRCRST` with `InvalidateSrcBCache` set. `UNVERIFIED` on Blackhole.
+/// `GATESRCRST` with `InvalidateSrcBCache` set. No effect was observed on Blackhole (step111).
 pub fn invalidate_src_b_cache() -> Instruction {
     encode::gatesrcrst(1).expect("InvalidateSrcBCache is one bit")
 }
@@ -702,15 +704,17 @@ pub mod model {
         mut sink: impl FnMut(Write),
     ) -> Result<(), &'static str> {
         for &(rows, addr_mod) in moves {
-            let (s, d, eight) = match rows {
-                Rows::One { src_row, dst_row } => (src_row, dst_row, false),
-                Rows::Eight { src_row, dst_row } => (src_row, dst_row, true),
+            let (s, d, mut count) = match rows {
+                Rows::One { src_row, dst_row } => (src_row, dst_row, 1),
+                Rows::Eight { src_row, dst_row } => (src_row, dst_row, 8),
             };
             // Measured on card 0 (probe_addr_mod_sweep): with the eight-row bit clear, instruction
             // bit 14 (the low bit of the `AddrMod` entry number) also widens the move
             // to a FOUR-row aligned block, whatever the entry's increments are.
-            let four = !eight && addr_mod & 1 == 1;
-            move_rows_impl(src, state, s, d, eight, four, use_dst32b_lo, &mut sink)?;
+            if count == 1 && addr_mod & 1 == 1 {
+                count = 4;
+            }
+            move_block(src, state, s, d, count, use_dst32b_lo, &mut sink)?;
             apply_addr_mod(&mut state, table, addr_mod);
         }
         Ok(())
@@ -730,28 +734,18 @@ pub mod model {
         use_dst32b_lo: bool,
         sink: impl FnMut(Write),
     ) -> Result<(), &'static str> {
-        move_rows_impl(
-            src,
-            state,
-            src_row,
-            dst_row,
-            move8_rows,
-            false,
-            use_dst32b_lo,
-            sink,
-        )
+        let count = if move8_rows { 8 } else { 1 };
+        move_block(src, state, src_row, dst_row, count, use_dst32b_lo, sink)
     }
 
-    /// [`move_rows`] with the four-row widening (`move4_rows`: instruction bit 14
-    /// set with the eight-row bit clear; see [`run_moves`]).
-    #[allow(clippy::too_many_arguments)]
-    fn move_rows_impl(
+    /// [`move_rows`] of an aligned block of `count` rows: 1, 8, or the 4 that instruction bit 14
+    /// widens a one-row move to (see [`run_moves`]).
+    fn move_block(
         src: &[[u32; 16]; 64],
         state: State,
         src_row: u32,
         dst_row: u32,
-        move8_rows: bool,
-        move4_rows: bool,
+        count: u32,
         use_dst32b_lo: bool,
         mut sink: impl FnMut(Write),
     ) -> Result<(), &'static str> {
@@ -767,22 +761,10 @@ pub mod model {
         if (use_dst32b || use_dst32b_lo) != (fp32 || int8) {
             return Err("DstRowValid update addressing is incorrect");
         }
-        let mut dst = dst_row + state.dst_base;
-        let mut src_r = src_row + state.src_rwc;
-        let n = if move8_rows {
-            dst &= 0x3f8;
-            src_r &= 0x38;
-            8
-        } else if move4_rows {
-            dst &= 0x3fc;
-            src_r &= 0x3c;
-            4
-        } else {
-            dst &= 0x3ff;
-            src_r &= 0x3f;
-            1
-        };
-        for k in 0..n {
+        let within = !(count - 1);
+        let dst = (dst_row + state.dst_base) & 0x3ff & within;
+        let src_r = (src_row + state.src_rwc) & 0x3f & within;
+        for k in 0..count {
             let (d, s) = ((dst + k) as usize, ((src_r + k) & 0x3f) as usize);
             for (c, &datum) in src[s].iter().enumerate() {
                 if state.block_columns[c / 2] & (1 << (c & 1)) != 0 {

@@ -7,9 +7,9 @@
 //! their Wormhole names: `THCON_SEC0_REG2_Tileize_mode` is the page's
 //! `DiscontiguousInputRows`, `THCON_SEC0_REG2_Haloize_mode` its `Transpose`,
 //! and in tileize mode `THCON_SEC0_REG2_Shift_amount_cntx0..2` are the three
-//! nibbles of the input row stride. Every mode value here is **UNVERIFIED on
-//! Blackhole silicon** until `step113_unpacker_modes`' silicon arms have run;
-//! the Wormhole `UNPACR_NOP` mode-7 precedent rebooted the host, so only the
+//! nibbles of the input row stride. The gates are
+//! `step113_unpacker_modes` and `step367_unpack_tilize`. The
+//! Wormhole `UNPACR_NOP` mode-7 precedent rebooted the host, so only the
 //! values the pages name are expressible and none is a raw integer.
 //!
 //! Deliberately absent: `Upsample_rate`, `Upsample_and_interleave` and the
@@ -47,6 +47,27 @@ pub enum UnpackModeError {
     TransposeToDst,
     Encode(EncodeError),
 }
+
+impl core::fmt::Display for UnpackModeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            UnpackModeError::StrideNotAligned { bytes } => {
+                write!(f, "a row stride of {bytes} bytes is not a multiple of 16")
+            }
+            UnpackModeError::StrideOutOfRange { bytes } => write!(
+                f,
+                "a row stride of {bytes} bytes is not in 1..={MAX_ROW_STRIDE_BYTES}"
+            ),
+            UnpackModeError::DatumTooNarrow { bits } => {
+                write!(f, "tileize cannot address datums of {bits} bits")
+            }
+            UnpackModeError::TransposeToDst => write!(f, "an unpack to Dst cannot transpose"),
+            UnpackModeError::Encode(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl core::error::Error for UnpackModeError {}
 
 impl From<EncodeError> for UnpackModeError {
     fn from(e: EncodeError) -> Self {

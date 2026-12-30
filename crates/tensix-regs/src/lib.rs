@@ -10,4 +10,5 @@
 #![forbid(unsafe_code)]
 
 pub mod cfg;
+pub mod perf;
 pub mod tensix;
