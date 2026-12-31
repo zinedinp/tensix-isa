@@ -199,19 +199,20 @@ fn an_unchecked_read_is_the_checked_one_where_the_checks_pass() {
                 let unchecked = plan.read_unchecked(channel, port, 0x4000, 0x2_0000, 2112);
                 match checked {
                     Ok(Some(r)) => {
-                        assert_eq!(unchecked, Some(r), "{usable:#x} {channel} {port}")
+                        assert_eq!(unchecked, Some(r), "{usable:#x} {channel} {port}");
                     }
                     _ => assert_eq!(unchecked, None, "{usable:#x} {channel} {port}"),
                 }
             }
         }
     }
-    assert_eq!(probe_gather::modes(probe_gather::MAGIC | 3), 3);
-    assert_eq!(
-        probe_gather::modes(0x1234_0003),
-        0,
-        "a stale word means nothing"
-    );
+    use probe_gather::Skip;
+    let both = Skip::CHECKS | Skip::ISSUE;
+    assert_eq!(both.word(), 0x9A7E_0003);
+    assert_eq!(Skip::from_word(both.word()), both);
+    assert_eq!(Skip::from_word(both.word() | 8), both);
+    let stale = Skip::from_word(0x1234_0003);
+    assert_eq!(stale, Skip::empty(), "a stale word means nothing");
 }
 
 #[test]

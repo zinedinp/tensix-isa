@@ -11,3 +11,4 @@ categories.workspace = true
 links = "tensix_noc"
 
 [dependencies]
+bitflags.workspace = true

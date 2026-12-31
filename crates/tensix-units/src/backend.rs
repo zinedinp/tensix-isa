@@ -27,13 +27,66 @@
 //! composed into a word before it is written.
 
 use crate::cfg::{ConfigField, ConfigSpan, ThreadConfigField};
-use crate::isa::generated::encode;
-use crate::isa::{self};
+use crate::isa::generated::{encode, typed};
+use crate::isa::{self, Bits};
 
 pub use crate::isa::Instruction;
 
+mod wait;
+pub use wait::*;
+
 /// Tensix GPRs per thread (`ScalarUnit.md`: `uint32_t GPRs[3][64]`).
 pub const GPR_COUNT: u32 = 64;
+
+/// One of the [`GPR_COUNT`] GPRs of the issuing thread.
+///
+/// A kernel names its registers by the constants, so there is none it can get wrong; [`Gpr::new`] is
+/// for an index worked out at run time.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub struct Gpr(Bits<6>);
+
+macro_rules! gprs {
+    ($($name:ident = $index:literal)*) => {
+        impl Gpr {
+            $(pub const $name: Gpr = Gpr(Bits::of::<$index>());)*
+        }
+    };
+}
+
+gprs! {
+    R0 = 0 R1 = 1 R2 = 2 R3 = 3 R4 = 4 R5 = 5 R6 = 6 R7 = 7
+    R8 = 8 R9 = 9 R10 = 10 R11 = 11 R12 = 12 R13 = 13 R14 = 14 R15 = 15
+    R16 = 16 R17 = 17 R18 = 18 R19 = 19 R20 = 20 R21 = 21 R22 = 22 R23 = 23
+    R24 = 24 R25 = 25 R26 = 26 R27 = 27 R28 = 28 R29 = 29 R30 = 30 R31 = 31
+    R32 = 32 R33 = 33 R34 = 34 R35 = 35 R36 = 36 R37 = 37 R38 = 38 R39 = 39
+    R40 = 40 R41 = 41 R42 = 42 R43 = 43 R44 = 44 R45 = 45 R46 = 46 R47 = 47
+    R48 = 48 R49 = 49 R50 = 50 R51 = 51 R52 = 52 R53 = 53 R54 = 54 R55 = 55
+    R56 = 56 R57 = 57 R58 = 58 R59 = 59 R60 = 60 R61 = 61 R62 = 62 R63 = 63
+}
+
+impl Gpr {
+    /// GPR `index`, if there is one.
+    pub const fn new(index: u32) -> Option<Gpr> {
+        match Bits::new(index) {
+            Some(index) => Some(Gpr(index)),
+            None => None,
+        }
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0.get()
+    }
+
+    /// The operand that names it.
+    pub const fn operand(self) -> Bits<6> {
+        self.0
+    }
+
+    /// Its two 16-bit halves, as `SETDMAREG` numbers them: `2n`, the low one, and `2n + 1`.
+    const fn halves(self) -> [Bits<7>; 2] {
+        [Bits::low(self.index() * 2), Bits::low(self.index() * 2 + 1)]
+    }
+}
 
 /// `Config` words in one bank, and therefore the exclusive upper bound on a
 /// `WRCFG` `CfgIndex` (`WRCFG.md`: `if (CfgIndex >= (CFG_STATE_SIZE*4))
@@ -45,6 +98,34 @@ pub const CONFIG_INDEX_LIMIT: u32 = crate::cfg::CONFIG_WORDS_PER_BANK;
 /// `BackendConfiguration.md`: writing anything here, except via `RMWCIB`, zeroes
 /// `Config[i][0 .. GLOBAL_CFGREG_BASE_ADDR32]`.
 pub const STATE_RESET_EN_ADDR32: u16 = crate::cfg::generated::alu::STATE_RESET_EN.addr32();
+
+/// A `Config` word that `WRCFG` may write whole: one of the bank's, and not `STATE_RESET_EN`.
+///
+/// `BackendConfiguration.md` says writing *anything* to that word — by any instruction but `RMWCIB`
+/// — instantaneously zeroes every `Config` word below `GLOBAL_CFGREG_BASE_ADDR32`. It is a
+/// whole-configuration reset wearing the shape of an ordinary field write; [`reset_config`] is the
+/// way to say "I meant that".
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ConfigWord(Bits<11>);
+
+impl ConfigWord {
+    /// Word `addr32` of the bank.
+    pub const fn new(addr32: u16) -> Result<ConfigWord, EncodeError> {
+        let index = addr32 as u32;
+        if addr32 == STATE_RESET_EN_ADDR32 {
+            return Err(EncodeError::WouldResetConfig);
+        }
+        match Bits::new(index) {
+            Some(word) if index < CONFIG_INDEX_LIMIT => Ok(ConfigWord(word)),
+            _ => Err(EncodeError::ConfigIndexOutOfBounds { index }),
+        }
+    }
+
+    /// The word that holds `field`.
+    pub const fn of(field: ConfigField) -> Result<ConfigWord, EncodeError> {
+        ConfigWord::new(field.addr32())
+    }
+}
 
 /// `ThreadConfig` entries, and the exclusive upper bound on a `SETC16` `CfgIndex`
 /// (`SETC16.md`: `if (CfgIndex >= THD_STATE_SIZE) UndefinedBehavior()`).
@@ -180,19 +261,17 @@ pub(crate) const fn check_gpr(index: u32) -> Result<(), EncodeError> {
 ///
 /// Returned in the order they must be pushed. `ResultHalfReg` indexes 16-bit
 /// halves, so GPR *n* occupies halves `2n` and `2n + 1`.
-pub const fn set_gpr(gpr: u32, value: u32) -> Result<[Instruction; 2], EncodeError> {
-    if let Err(e) = check_gpr(gpr) {
-        return Err(e);
-    }
-    let low = match encode::setdmareg_immediate(value & 0xFFFF, gpr * 2) {
-        Ok(i) => i,
-        Err(e) => return Err(EncodeError::Field(e)),
-    };
-    let high = match encode::setdmareg_immediate(value >> 16, gpr * 2 + 1) {
-        Ok(i) => i,
-        Err(e) => return Err(EncodeError::Field(e)),
-    };
-    Ok([low, high])
+pub const fn set_gpr(gpr: Gpr, value: u32) -> [Instruction; 2] {
+    let [low, high] = gpr.halves();
+    [
+        typed::setdmareg_immediate(Bits::low(value), low),
+        typed::setdmareg_immediate(Bits::low(value >> 16), high),
+    ]
+}
+
+/// `ADDDMAREG`: GPR `sum` as `left + right`, modulo 2^32.
+pub const fn add_gprs(sum: Gpr, right: Gpr, left: Gpr) -> Instruction {
+    typed::adddmareg(sum.operand(), right.operand(), left.operand())
 }
 
 /// Write the global backend PRNG seed register.
@@ -205,23 +284,16 @@ pub const fn set_gpr(gpr: u32, value: u32) -> Result<[Instruction; 2], EncodeErr
 /// Blackhole cards. The separately gated RISC-V full-width configuration-store
 /// path, fence and settling interval does restart the stream; this WRCFG helper
 /// is a diagnostic register write, not an application RNG contract.
-pub fn write_prng_seed(gpr: u32, seed: u32) -> Result<[Instruction; 4], EncodeError> {
-    let halves = set_gpr(gpr, seed)?;
-    let write = write_word(
-        gpr,
-        crate::cfg::generated::global::PRNG_SEED_Seed_Val.addr32(),
-    )?;
-    Ok([halves[0], halves[1], write, nop()])
+pub const fn write_prng_seed(gpr: Gpr, seed: u32) -> [Instruction; 4] {
+    const SEED: ConfigWord = tensix_insn::constant!(ConfigWord::of(
+        crate::cfg::generated::global::PRNG_SEED_Seed_Val
+    ));
+    let [low, high] = set_gpr(gpr, seed);
+    [low, high, write_word(gpr, SEED), nop()]
 }
 
 /// `WRCFG`: copy one GPR into one `Config` word of the bank the issuing thread's
 /// `CFG_STATE_ID_StateID` selects.
-///
-/// Refuses [`STATE_RESET_EN_ADDR32`]. `BackendConfiguration.md` says writing
-/// *anything* to that word — by any instruction but `RMWCIB` — instantaneously
-/// zeroes every `Config` word below `GLOBAL_CFGREG_BASE_ADDR32`. It is a
-/// whole-configuration reset wearing the shape of an ordinary field write, and
-/// this module has no other way to express "I meant that".
 ///
 /// Whole words only. A sub-word field has to be composed into the word first —
 /// [`ConfigWords`] is what does that — because `WRCFG` overwrites all 32 bits and
@@ -229,29 +301,15 @@ pub fn write_prng_seed(gpr: u32, seed: u32) -> Result<[Instruction; 4], EncodeEr
 ///
 /// **The instruction after this one must not consume what it wrote** (`WRCFG.md`,
 /// "Instruction scheduling"). [`ConfigWords::program`] places the [`nop`] for you.
-pub const fn write_word(gpr: u32, addr32: u16) -> Result<Instruction, EncodeError> {
-    if let Err(e) = check_gpr(gpr) {
-        return Err(e);
-    }
-    if addr32 as u32 >= CONFIG_INDEX_LIMIT {
-        return Err(EncodeError::ConfigIndexOutOfBounds {
-            index: addr32 as u32,
-        });
-    }
-    if addr32 == STATE_RESET_EN_ADDR32 {
-        return Err(EncodeError::WouldResetConfig);
-    }
-    match encode::wrcfg(gpr, 0, addr32 as u32) {
-        Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::Field(e)),
-    }
+pub const fn write_word(gpr: Gpr, word: ConfigWord) -> Instruction {
+    typed::wrcfg(gpr.operand(), Bits::ZERO, word.0)
 }
 
 /// Zero every `Config` word below `GLOBAL_CFGREG_BASE_ADDR32`, on purpose.
 ///
 /// The spec's own whole-configuration reset: any write to `STATE_RESET_EN` other
-/// than by `RMWCIB` does it (`BackendConfiguration.md`). [`write_word`] refuses
-/// that write because an *accidental* one looks like an ordinary field write;
+/// than by `RMWCIB` does it (`BackendConfiguration.md`). [`ConfigWord`] is never
+/// that word because an *accidental* write looks like an ordinary field write;
 /// this is the deliberate form. Needed on silicon, where `Config` outlives the
 /// program that wrote it -- including tt-metal's: a tile it had used still held
 /// `ALU_ACC_CTRL_SFPU_Fp32_enabled = 1`, which changes how `SFPSTORE` lays FP32
@@ -260,20 +318,11 @@ pub const fn write_word(gpr: u32, addr32: u16) -> Result<Instruction, EncodeErro
 ///
 /// `SETDMAREG` x2, `WRCFG`, then a wait on the Configuration Unit (C12) that
 /// holds every following instruction back until the reset has landed.
-pub const fn reset_config(gpr: u32) -> Result<[Instruction; 4], EncodeError> {
-    let pair = match set_gpr(gpr, 0) {
-        Ok(p) => p,
-        Err(e) => return Err(e),
-    };
-    let reset = match encode::wrcfg(gpr, 0, STATE_RESET_EN_ADDR32 as u32) {
-        Ok(i) => i,
-        Err(e) => return Err(EncodeError::Field(e)),
-    };
-    let wait = match stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY) {
-        Ok(i) => i,
-        Err(e) => return Err(e),
-    };
-    Ok([pair[0], pair[1], reset, wait])
+pub const fn reset_config(gpr: Gpr) -> [Instruction; 4] {
+    let [low, high] = set_gpr(gpr, 0);
+    let word = Bits::of::<{ STATE_RESET_EN_ADDR32 as u32 }>();
+    let reset = typed::wrcfg(gpr.operand(), Bits::ZERO, word);
+    [low, high, reset, wait_for_config(Before::EVERYTHING)]
 }
 
 /// `WRCFG` in its 128-bit form: copy GPRs `gpr..gpr+4` into the four `Config` words
@@ -285,10 +334,8 @@ pub const fn reset_config(gpr: u32) -> Result<[Instruction; 4], EncodeError> {
 /// `WRCFG.md` masks both indices with `& ~3` instead of refusing an unaligned one,
 /// so a misaligned request would silently write four words somewhere else. Refused
 /// here rather than rounded.
-pub const fn write_span(gpr: u32, span: ConfigSpan) -> Result<Instruction, EncodeError> {
-    if let Err(e) = check_gpr(gpr) {
-        return Err(e);
-    }
+pub const fn write_span(gpr: Gpr, span: ConfigSpan) -> Result<Instruction, EncodeError> {
+    let gpr = gpr.index();
     if span.words() != 4 {
         return Err(EncodeError::SpanNotFourWords {
             words: span.words() as u32,
@@ -305,38 +352,6 @@ pub const fn write_span(gpr: u32, span: ConfigSpan) -> Result<Instruction, Encod
         Ok(i) => Ok(i),
         Err(e) => Err(EncodeError::Field(e)),
     }
-}
-
-/// The four `set_gpr` pairs plus the 128-bit [`write_span`] that stage `words` into
-/// `span`, in push order. Nine instructions.
-///
-/// `gpr` is the first of four consecutive GPRs and must be a multiple of four.
-pub const fn write_span_words(
-    gpr: u32,
-    span: ConfigSpan,
-    words: [u32; 4],
-) -> Result<[Instruction; 9], EncodeError> {
-    let a = match set_gpr(gpr, words[0]) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
-    let b = match set_gpr(gpr + 1, words[1]) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
-    let c = match set_gpr(gpr + 2, words[2]) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
-    let d = match set_gpr(gpr + 3, words[3]) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
-    let w = match write_span(gpr, span) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
-    Ok([a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1], w])
 }
 
 /// `SETC16`: write one whole 16-bit `ThreadConfig` entry of the issuing thread.
@@ -411,12 +426,31 @@ impl ThreadConfigEntry {
     }
 }
 
+/// The `SETC16` of one `ThreadConfig` entry: `values` in its fields, the rest of it zero.
+pub const fn thread_entry(values: &[(ThreadConfigField, u16)]) -> Result<Instruction, EncodeError> {
+    let Some(&(first, _)) = values.first() else {
+        return Err(EncodeError::ThreadConfigIndexOutOfBounds {
+            index: THREAD_CONFIG_INDEX_LIMIT,
+        });
+    };
+    let mut entry = ThreadConfigEntry::zeroed(first.addr32());
+    let mut i = 0;
+    while i < values.len() {
+        entry = match entry.set(values[i].0, values[i].1) {
+            Ok(entry) => entry,
+            Err(e) => return Err(e),
+        };
+        i += 1;
+    }
+    entry.encode()
+}
+
 /// A Tensix `NOP`.
 ///
 /// Required after `WRCFG` before anything consumes what it wrote
 /// (`WRCFG.md`, "Instruction scheduling").
-pub fn nop() -> Instruction {
-    encode::nop().expect("NOP has no operands")
+pub const fn nop() -> Instruction {
+    typed::nop()
 }
 
 /// How many distinct `Config` words one [`ConfigWords`] can stage.
@@ -458,11 +492,23 @@ impl ConfigWords {
         }
     }
 
-    fn slot(&mut self, addr32: u16) -> Result<&mut u32, EncodeError> {
-        for i in 0..self.len {
+    /// [`ConfigWords::set`] for each of `values`, from nothing: the constant part of a kernel's
+    /// configuration, which [`tensix_insn::constant!`] has the compiler check.
+    pub const fn of(values: &[(ConfigField, u32)]) -> Result<Self, EncodeError> {
+        let mut words = Self::new();
+        match words.set_all(values) {
+            Ok(_) => Ok(words),
+            Err(e) => Err(e),
+        }
+    }
+
+    const fn slot(&mut self, addr32: u16) -> Result<&mut u32, EncodeError> {
+        let mut i = 0;
+        while i < self.len {
             if self.words[i].0 == addr32 {
                 return Ok(&mut self.words[i].1);
             }
+            i += 1;
         }
         if self.len == MAX_CONFIG_WORDS {
             return Err(EncodeError::TooManyWords {
@@ -480,21 +526,42 @@ impl ConfigWords {
     }
 
     /// Give a word a starting value, for the bits no field will set.
-    pub fn seed(&mut self, addr32: u16, value: u32) -> Result<&mut Self, EncodeError> {
-        *self.slot(addr32)? = value;
+    pub const fn seed(&mut self, addr32: u16, value: u32) -> Result<&mut Self, EncodeError> {
+        match self.slot(addr32) {
+            Ok(word) => *word = value,
+            Err(e) => return Err(e),
+        }
         Ok(self)
     }
 
     /// Place `value` into `field`, leaving the rest of its word alone.
-    pub fn set(&mut self, field: ConfigField, value: u32) -> Result<&mut Self, EncodeError> {
+    pub const fn set(&mut self, field: ConfigField, value: u32) -> Result<&mut Self, EncodeError> {
         if !field.fits(value) {
             return Err(EncodeError::ValueTooLarge {
                 value,
                 max: field.max_value(),
             });
         }
-        let word = self.slot(field.addr32())?;
-        *word = field.insert(*word, value);
+        match self.slot(field.addr32()) {
+            Ok(word) => *word = field.insert(*word, value),
+            Err(e) => return Err(e),
+        }
+        Ok(self)
+    }
+
+    /// [`ConfigWords::set`] for each of `values`, in order. A refused one leaves those before it set.
+    pub const fn set_all(
+        &mut self,
+        values: &[(ConfigField, u32)],
+    ) -> Result<&mut Self, EncodeError> {
+        let mut i = 0;
+        while i < values.len() {
+            let (field, value) = values[i];
+            if let Err(e) = self.set(field, value) {
+                return Err(e);
+            }
+            i += 1;
+        }
         Ok(self)
     }
 
@@ -518,7 +585,7 @@ impl ConfigWords {
     /// its `WRCFG` before the next `SETDMAREG` pair overwrites it. The trailing
     /// `NOP` is the separation `WRCFG.md` requires before anything reads the
     /// configuration.
-    pub fn program(&self, scratch_gpr: u32, out: &mut [Instruction]) -> Result<usize, EncodeError> {
+    pub fn program(&self, scratch_gpr: Gpr, out: &mut [Instruction]) -> Result<usize, EncodeError> {
         let needed = self.program_len();
         if out.len() < needed {
             return Err(EncodeError::TooManyWords {
@@ -527,10 +594,9 @@ impl ConfigWords {
         }
         let mut n = 0;
         for &(addr32, value) in self.words() {
-            let pair = set_gpr(scratch_gpr, value)?;
-            out[n] = pair[0];
-            out[n + 1] = pair[1];
-            out[n + 2] = write_word(scratch_gpr, addr32)?;
+            let word = ConfigWord::new(addr32)?;
+            [out[n], out[n + 1]] = set_gpr(scratch_gpr, value);
+            out[n + 2] = write_word(scratch_gpr, word);
             n += 3;
         }
         if self.len != 0 {
@@ -539,170 +605,6 @@ impl ConfigWords {
         }
         Ok(n)
     }
-}
-
-/// `STALLWAIT` block-mask bits B0..B8 (`STALLWAIT.md`, "Block mask").
-///
-/// Blackhole renumbers these relative to Wormhole, and the specification tells
-/// software to abstract the difference rather than hardcode it. This is that
-/// abstraction; it is the Blackhole numbering.
-pub mod block {
-    /// B0 — Miscellaneous Unit, Mover, Scalar Unit, Packer *and* Unpacker.
-    pub const ANY_DMA: u32 = 1 << 0;
-    /// B1 — Sync Unit.
-    pub const SYNC: u32 = 1 << 1;
-    /// B2 — Packer.
-    pub const PACKER: u32 = 1 << 2;
-    /// B3 — Unpackers.
-    pub const UNPACKER: u32 = 1 << 3;
-    /// B4 — Mover.
-    pub const MOVER: u32 = 1 << 4;
-    /// B5 — Scalar Unit (ThCon).
-    pub const SCALAR: u32 = 1 << 5;
-    /// B6 — Matrix Unit (FPU).
-    pub const MATRIX: u32 = 1 << 6;
-    /// B7 — Configuration Unit.
-    pub const CONFIG: u32 = 1 << 7;
-    /// B8 — Vector Unit (SFPU).
-    pub const SFPU: u32 = 1 << 8;
-}
-
-/// `STALLWAIT` condition-mask bits C0..C12 (`STALLWAIT.md`, "Condition mask").
-///
-/// Each reads "keep on waiting if…", so a set bit is a reason to stall.
-pub mod cond {
-    /// C0 — the Scalar Unit has memory requests outstanding for this thread.
-    pub const SCALAR_OUTSTANDING: u32 = 1 << 0;
-    /// C1 — this thread has an instruction anywhere in unpacker 0's pipeline.
-    pub const UNPACKER0_BUSY: u32 = 1 << 1;
-    /// C2 — this thread has an instruction anywhere in unpacker 1's pipeline.
-    pub const UNPACKER1_BUSY: u32 = 1 << 2;
-    /// C3 — this thread has an instruction anywhere in the packer pipeline.
-    pub const PACKER_BUSY: u32 = 1 << 3;
-    /// C4 — this thread has an instruction anywhere in the Matrix Unit pipeline.
-    pub const MATRIX_BUSY: u32 = 1 << 4;
-    /// C5 — `SrcA[Unpackers[0].SrcBank].AllowedClient != Unpackers`.
-    pub const SRCA_NOT_UNPACKER: u32 = 1 << 5;
-    /// C6 — `SrcB[Unpackers[1].SrcBank].AllowedClient != Unpackers`.
-    pub const SRCB_NOT_UNPACKER: u32 = 1 << 6;
-    /// C7 — `SrcA[MatrixUnit.SrcABank].AllowedClient != MatrixUnit`.
-    pub const SRCA_NOT_MATRIX: u32 = 1 << 7;
-    /// C8 — `SrcB[MatrixUnit.SrcBBank].AllowedClient != MatrixUnit`.
-    pub const SRCB_NOT_MATRIX: u32 = 1 << 8;
-    /// C9 — the Mover has memory requests outstanding, from any thread.
-    pub const MOVER_OUTSTANDING: u32 = 1 << 9;
-    /// C10 — this thread's RISC-V core has a request against GPRs, configuration
-    /// or TDMA-RISC that has been emitted but not processed.
-    pub const RISCV_REQUEST_PENDING: u32 = 1 << 10;
-    /// C11 — this thread has an instruction anywhere in the SFPU pipeline.
-    pub const SFPU_BUSY: u32 = 1 << 11;
-    /// C12 — *any* thread has an instruction in the Configuration Unit pipeline.
-    pub const CONFIG_BUSY: u32 = 1 << 12;
-}
-
-/// `STALLWAIT` with an arbitrary pair of masks.
-///
-/// Prefer the paired helpers below. The specification's own notes on the condition
-/// mask say which block bit each condition needs, and a condition set without its
-/// block bit waits without stopping anything from running past it — which looks
-/// like a race rather than a missing bit.
-pub const fn stallwait(block_mask: u32, condition_mask: u32) -> Result<Instruction, EncodeError> {
-    match encode::stallwait(block_mask, condition_mask) {
-        Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::Field(e)),
-    }
-}
-
-/// Which of this thread's *following* instructions a wait must hold back: the
-/// units that consume what the waited-on unit produces.
-///
-/// `STALLWAIT`'s block mask does not name what to wait *for* -- the condition mask
-/// does that -- it names which later instructions stall until the condition
-/// clears (`STALLWAIT.md`, "Block mask"). Everything else runs past it. So a wait
-/// for unpacker 0 that blocks only B3 (the unpackers) holds back the next
-/// `UNPACR` and lets the `SFPLOAD`s that read what it wrote go ahead. The first
-/// silicon run of the elementwise gate did exactly that and read `Dst` before the
-/// unpacker had written it; ttsim evaluates each unit synchronously and cannot
-/// show the race. Every wait helper therefore takes the consumer as an argument
-/// it cannot omit, and blocks the producer's own unit in addition.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct Before(u32);
-
-impl Before {
-    pub const UNPACKER: Before = Before(block::UNPACKER);
-    pub const PACKER: Before = Before(block::PACKER);
-    pub const MATRIX: Before = Before(block::MATRIX);
-    pub const SFPU: Before = Before(block::SFPU);
-    pub const CONFIG: Before = Before(block::CONFIG);
-    pub const SCALAR: Before = Before(block::SCALAR);
-    pub const MOVER: Before = Before(block::MOVER);
-    /// Every unit: a full barrier on this thread. What the end of a program, or
-    /// anything a RISC-V core or the host will read afterwards, wants.
-    pub const EVERYTHING: Before = Before(
-        block::ANY_DMA
-            | block::SYNC
-            | block::PACKER
-            | block::UNPACKER
-            | block::MOVER
-            | block::SCALAR
-            | block::MATRIX
-            | block::CONFIG
-            | block::SFPU,
-    );
-
-    /// Both sets of consumers.
-    pub const fn and(self, other: Before) -> Before {
-        Before(self.0 | other.0)
-    }
-
-    pub const fn mask(self) -> u32 {
-        self.0
-    }
-}
-
-/// Drain this thread's scalar memory requests (Blackhole C0), blocking scalar
-/// issue and the selected consumers. This does not drain another thread.
-pub const fn wait_for_scalar(before: Before) -> Result<Instruction, EncodeError> {
-    stallwait(block::SCALAR | before.0, cond::SCALAR_OUTSTANDING)
-}
-
-/// Drain the shared hardware mover (Blackhole C9), blocking mover issue and
-/// selected consumers. The caller must own mover configuration until completion.
-pub const fn wait_for_mover(before: Before) -> Result<Instruction, EncodeError> {
-    stallwait(block::MOVER | before.0, cond::MOVER_OUTSTANDING)
-}
-
-/// Wait until this thread has drained unpacker 0 (C1), holding back its own
-/// unit (B3) and `before`.
-pub const fn wait_for_unpacker0(before: Before) -> Result<Instruction, EncodeError> {
-    stallwait(block::UNPACKER | before.0, cond::UNPACKER0_BUSY)
-}
-
-/// Wait until this thread has drained unpacker 1 (C2), holding back B3 and
-/// `before`.
-pub const fn wait_for_unpacker1(before: Before) -> Result<Instruction, EncodeError> {
-    stallwait(block::UNPACKER | before.0, cond::UNPACKER1_BUSY)
-}
-
-/// Wait until this thread has drained the packer (C3), holding back B2 and
-/// `before`.
-pub const fn wait_for_packer(before: Before) -> Result<Instruction, EncodeError> {
-    stallwait(block::PACKER | before.0, cond::PACKER_BUSY)
-}
-
-/// Wait until this thread has drained the SFPU (C11), holding back B8 and
-/// `before`.
-pub const fn wait_for_sfpu(before: Before) -> Result<Instruction, EncodeError> {
-    stallwait(block::SFPU | before.0, cond::SFPU_BUSY)
-}
-
-/// Wait until this thread has drained the Matrix Unit (C4), holding back B6 and
-/// `before`.
-///
-/// `ZEROACC` runs on the Matrix Unit, not on the SFPU — easy to get wrong, since
-/// everything around it in a `Dst` scrub is SFPU work.
-pub const fn wait_for_matrix(before: Before) -> Result<Instruction, EncodeError> {
-    stallwait(block::MATRIX | before.0, cond::MATRIX_BUSY)
 }
 
 /// CFGSHIFTMASK ALU operations, in specification order.
@@ -740,16 +642,15 @@ pub enum Scratch {
 /// Read a whole Config word from the issuing thread's selected bank.
 /// The wait blocks every subsequent consumer until the Configuration Unit retires.
 /// This accepts word indices, never ThreadConfig fields.
-pub fn read_word(result_gpr: u32, addr32: u16) -> Result<[Instruction; 2], EncodeError> {
-    check_gpr(result_gpr)?;
+pub fn read_word(result_gpr: Gpr, addr32: u16) -> Result<[Instruction; 2], EncodeError> {
     if u32::from(addr32) >= CONFIG_INDEX_LIMIT {
         return Err(EncodeError::ConfigIndexOutOfBounds {
             index: addr32.into(),
         });
     }
     Ok([
-        encode::rdcfg(result_gpr, addr32.into()).map_err(EncodeError::Field)?,
-        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
+        encode::rdcfg(result_gpr.index(), addr32.into()).map_err(EncodeError::Field)?,
+        wait_for_config(Before::EVERYTHING),
     ])
 }
 
@@ -793,7 +694,7 @@ pub fn modify_word(
             .rotate_amt(rotation)
             .encode()
             .map_err(EncodeError::Field)?,
-        stallwait(Before::EVERYTHING.mask(), cond::CONFIG_BUSY)?,
+        wait_for_config(Before::EVERYTHING),
     ])
 }
 
@@ -801,24 +702,27 @@ pub fn modify_word(
 mod tests {
     use super::*;
     use crate::cfg::generated::{alu, thcon, thread};
-    use crate::isa::generated::defs;
 
     #[test]
     fn diagnostic_seed_sequence_checks_the_register_and_scheduling_bubble() {
-        let [lo, hi, write, bubble] = write_prng_seed(8, 0x12345678).unwrap();
+        let [lo, hi, write, bubble] = write_prng_seed(Gpr::R8, 0x12345678);
         assert_eq!(lo.operand("NewValue"), Some(0x5678));
         assert_eq!(hi.operand("NewValue"), Some(0x1234));
         assert_eq!(write.operand("CfgIndex"), Some(186));
         assert_eq!(write.operand("InputReg"), Some(8));
         assert_eq!(bubble.def().key(), "NOP");
-        assert!(write_prng_seed(GPR_COUNT - 1, 0).is_ok());
-        assert!(write_prng_seed(GPR_COUNT, 0).is_err());
-        assert!(write_prng_seed(u32::MAX, 0).is_err());
+    }
+
+    #[test]
+    fn a_thread_has_sixty_four_gprs() {
+        assert_eq!(Gpr::new(GPR_COUNT - 1), Some(Gpr::R63));
+        assert_eq!(Gpr::new(GPR_COUNT), None);
+        assert_eq!(Gpr::new(u32::MAX), None);
     }
 
     #[test]
     fn set_gpr_writes_both_halves_in_push_order() {
-        let [low, high] = set_gpr(3, 0xDEAD_BEEF).unwrap();
+        let [low, high] = set_gpr(Gpr::R3, 0xDEAD_BEEF);
         // `ResultHalfReg` indexes 16-bit halves, so GPR 3 is halves 6 and 7.
         assert_eq!(low.operand("ResultHalfReg"), Some(6));
         assert_eq!(low.operand("NewValue"), Some(0xBEEF));
@@ -828,7 +732,7 @@ mod tests {
 
     #[test]
     fn write_word_names_the_config_index() {
-        let insn = write_word(3, 72).unwrap();
+        let insn = write_word(Gpr::R3, ConfigWord::new(72).unwrap());
         assert_eq!(insn.def().key(), "WRCFG");
         assert_eq!(insn.operand("InputReg"), Some(3));
         assert_eq!(insn.operand("Is128Bit"), Some(0));
@@ -838,10 +742,10 @@ mod tests {
     #[test]
     fn write_span_is_the_128_bit_form() {
         let span = thcon::THCON_SEC0_REG0_TileDescriptor;
-        let insn = write_span(4, span).unwrap();
+        let insn = write_span(Gpr::R4, span).unwrap();
         assert_eq!(insn.operand("Is128Bit"), Some(1));
         assert_eq!(insn.operand("InputReg"), Some(4));
-        assert_eq!(insn.operand("CfgIndex"), Some(span.addr32() as u32));
+        assert_eq!(insn.operand("CfgIndex"), Some(u32::from(span.addr32())));
     }
 
     /// `WRCFG.md` masks both indices with `& ~3` rather than refusing, so an
@@ -854,10 +758,10 @@ mod tests {
             "the span itself is aligned"
         );
         assert_eq!(
-            write_span(5, span),
+            write_span(Gpr::R5, span),
             Err(EncodeError::Misaligned128 {
                 gpr: 5,
-                index: span.addr32() as u32
+                index: u32::from(span.addr32())
             })
         );
     }
@@ -867,7 +771,7 @@ mod tests {
     fn writing_state_reset_en_is_refused() {
         assert_eq!(STATE_RESET_EN_ADDR32, alu::STATE_RESET_EN.addr32());
         assert_eq!(
-            write_word(0, STATE_RESET_EN_ADDR32),
+            ConfigWord::new(STATE_RESET_EN_ADDR32),
             Err(EncodeError::WouldResetConfig)
         );
         // And it is reachable the obvious way, so the refusal is load-bearing.
@@ -875,7 +779,7 @@ mod tests {
         words.set(alu::STATE_RESET_EN, 1).unwrap();
         let mut out = [nop(); 8];
         assert_eq!(
-            words.program(0, &mut out).err(),
+            words.program(Gpr::R0, &mut out).err(),
             Some(EncodeError::WouldResetConfig)
         );
     }
@@ -883,7 +787,7 @@ mod tests {
     #[test]
     fn out_of_bounds_indices_are_refused() {
         assert_eq!(
-            write_word(0, CONFIG_INDEX_LIMIT as u16),
+            ConfigWord::new(CONFIG_INDEX_LIMIT as u16),
             Err(EncodeError::ConfigIndexOutOfBounds {
                 index: CONFIG_INDEX_LIMIT
             })
@@ -893,10 +797,6 @@ mod tests {
             Err(EncodeError::ThreadConfigIndexOutOfBounds {
                 index: THREAD_CONFIG_INDEX_LIMIT
             })
-        );
-        assert_eq!(
-            set_gpr(GPR_COUNT, 0),
-            Err(EncodeError::BadGpr { index: 64 })
         );
     }
 
@@ -930,7 +830,7 @@ mod tests {
             .unwrap();
 
         let mut out = [nop(); 16];
-        let n = words.program(0, &mut out).unwrap();
+        let n = words.program(Gpr::R0, &mut out).unwrap();
         assert_eq!(n, 7, "two words: (SETDMAREG x2 + WRCFG) x2, then one NOP");
         assert_eq!(out[2].def().key(), "WRCFG");
         assert_eq!(out[5].def().key(), "WRCFG");
@@ -946,7 +846,11 @@ mod tests {
         let words = ConfigWords::new();
         let mut out = [nop(); 4];
         assert_eq!(words.program_len(), 0);
-        assert_eq!(words.program(0, &mut out).unwrap(), 0, "not even the NOP");
+        assert_eq!(
+            words.program(Gpr::R0, &mut out).unwrap(),
+            0,
+            "not even the NOP"
+        );
     }
 
     #[test]
@@ -982,78 +886,13 @@ mod tests {
 
         let insn = entry.encode().unwrap();
         assert_eq!(insn.def().key(), "SETC16");
-        assert_eq!(insn.operand("CfgIndex"), Some(a.addr32() as u32));
-        assert_eq!(insn.operand("NewValue"), Some(entry.value() as u32));
+        assert_eq!(insn.operand("CfgIndex"), Some(u32::from(a.addr32())));
+        assert_eq!(insn.operand("NewValue"), Some(u32::from(entry.value())));
     }
 
     #[test]
     fn a_field_from_another_entry_cannot_be_set_into_this_one() {
         let entry = ThreadConfigEntry::zeroed(thread::CLR_DVALID_SrcA_Disable.addr32());
         assert!(entry.set(thread::CFG_STATE_ID_StateID, 1).is_err());
-    }
-
-    /// Each helper waits on its own condition, always holds back its own unit --
-    /// a condition without its block bit waits without stopping anything -- and
-    /// also holds back the consumers it is given.
-    #[test]
-    fn the_stall_helpers_block_their_own_unit_and_the_named_consumers() {
-        for (insn, block, cond) in [
-            (
-                wait_for_unpacker0(Before::SFPU),
-                block::UNPACKER | block::SFPU,
-                cond::UNPACKER0_BUSY,
-            ),
-            (
-                wait_for_packer(Before::EVERYTHING),
-                Before::EVERYTHING.mask(),
-                cond::PACKER_BUSY,
-            ),
-            (
-                wait_for_sfpu(Before::PACKER),
-                block::SFPU | block::PACKER,
-                cond::SFPU_BUSY,
-            ),
-            (
-                wait_for_matrix(Before::MATRIX),
-                block::MATRIX,
-                cond::MATRIX_BUSY,
-            ),
-        ] {
-            let insn = insn.unwrap();
-            assert_eq!(insn.def().key(), "STALLWAIT_BH");
-            assert_eq!(insn.operand("BlockMask"), Some(block));
-            assert_eq!(insn.operand("ConditionMask"), Some(cond));
-        }
-    }
-
-    /// The case that broke the elementwise gate on silicon: an unpack into `Dst`
-    /// followed by SFPU reads of it. The wait must hold the SFPU, not only the
-    /// unpackers.
-    #[test]
-    fn an_unpack_consumed_by_the_sfpu_holds_the_sfpu() {
-        let insn = wait_for_unpacker0(Before::SFPU).unwrap();
-        let mask = insn.operand("BlockMask").unwrap();
-        assert_ne!(mask & block::SFPU, 0, "the SFPU would run past the wait");
-    }
-
-    /// Blackhole renumbers the condition mask relative to Wormhole, so these
-    /// constants are the Blackhole ones and must not be reused for the superseded
-    /// encoding.
-    #[test]
-    fn the_stall_masks_are_blackholes() {
-        assert_eq!(
-            defs::STALLWAIT.page(),
-            "TensixTile/TensixCoprocessor/STALLWAIT.md"
-        );
-        assert!(defs::STALLWAIT.provenance().is_documented_for_blackhole());
-        // Nine block bits and thirteen condition bits, per the page's own tables.
-        assert_eq!(defs::STALLWAIT.field("BlockMask").unwrap().width(), 9);
-        assert_eq!(defs::STALLWAIT.field("ConditionMask").unwrap().width(), 13);
-        assert_eq!(block::SFPU, 1 << 8, "B8 is the highest block bit");
-        assert_eq!(
-            cond::CONFIG_BUSY,
-            1 << 12,
-            "C12 is the highest condition bit"
-        );
     }
 }

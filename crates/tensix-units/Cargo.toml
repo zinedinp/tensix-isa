@@ -11,6 +11,7 @@ categories.workspace = true
 links = "tensix_units"
 
 [dependencies]
+bitflags.workspace = true
 tensix-insn.workspace = true
 tensix-regs.workspace = true
 tensix-numerics.workspace = true

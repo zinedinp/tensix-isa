@@ -326,16 +326,18 @@ pub enum SrcBroadcast {
 }
 
 impl SrcBroadcast {
-    pub const fn row(self) -> u32 {
-        matches!(self, Self::Row | Self::Scalar) as u32
+    /// Whether every row of the block reads `SrcB`'s first.
+    pub const fn row(self) -> bool {
+        matches!(self, Self::Row | Self::Scalar)
     }
-    pub const fn column(self) -> u32 {
-        matches!(self, Self::Column | Self::Scalar) as u32
+    /// Whether every column of the block reads `SrcB`'s first.
+    pub const fn column(self) -> bool {
+        matches!(self, Self::Column | Self::Scalar)
     }
     pub const fn coordinate(self, row: usize, col: usize) -> (usize, usize) {
         (
-            if self.row() != 0 { 0 } else { row },
-            if self.column() != 0 { 0 } else { col },
+            if self.row() { 0 } else { row },
+            if self.column() { 0 } else { col },
         )
     }
 }

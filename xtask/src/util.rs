@@ -6,6 +6,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// `writeln!` for generated source: a `String` takes all that is written to it.
+macro_rules! emit {
+    ($out:expr, $($line:tt)*) => {{
+        use std::fmt::Write as _;
+        writeln!($out, $($line)*).expect("a String takes all that is written to it")
+    }};
+}
+pub(crate) use emit;
+
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

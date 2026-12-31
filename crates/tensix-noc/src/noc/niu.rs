@@ -175,7 +175,7 @@ impl InFlight {
         self.cap = if cap == 0 {
             MAX_IN_FLIGHT
         } else {
-            cap.min(MAX_IN_FLIGHT as u32) as u16
+            cap.min(u32::from(MAX_IN_FLIGHT)) as u16
         };
         self.room = self.cap;
     }
@@ -208,7 +208,7 @@ impl InFlight {
         }
         let mut full = 0u32;
         loop {
-            let n = outstanding() as u16;
+            let n = u16::from(outstanding());
             if n < self.cap {
                 self.room = self.cap - n;
                 return full;
@@ -223,7 +223,7 @@ impl InFlight {
         if self.room != 0 {
             return true;
         }
-        let n = outstanding() as u16;
+        let n = u16::from(outstanding());
         if n < self.cap {
             self.room = self.cap - n;
             true
@@ -463,7 +463,7 @@ impl Command {
             (RET_ADDR_LO, ret.addr),
             (RET_ADDR_MID, 0),
             (RET_ADDR_HI, ret.hi()),
-            (PACKET_TAG, (txn.0 as u32) << 10),
+            (PACKET_TAG, u32::from(txn.0) << 10),
             (CTRL, ctrl | STATIC_VC_1),
             (AT_LEN_BE, len_be),
             (AT_DATA, data),
@@ -550,7 +550,7 @@ impl DramRequest {
                 addr: 0,
             }
             .hi(),
-            tag: (txn.0 as u32) << 10,
+            tag: u32::from(txn.0) << 10,
             ctrl: CMD_RD | RESP_MARKED | STATIC_VC_1,
             len,
         })
@@ -583,7 +583,7 @@ impl DramMove {
             .ok_or(RequestError::PortNoc)?;
         let len = u32::try_from(range.len()).map_err(|_| RequestError::Length)?;
         // `CHANNEL_BYTES` is below 4 GiB, so the offset fits the low word.
-        let dram_at = range.offset() as u32;
+        let dram_at = range.offset32();
         let modulus = if write { 16 } else { crate::dram::ALIGN as u32 };
         if len == 0 {
             return Err(RequestError::Length);
@@ -609,7 +609,7 @@ impl DramMove {
             l1,
             len,
             write,
-            tag: (txn.0 as u32) << 10,
+            tag: u32::from(txn.0) << 10,
         })
     }
 
@@ -755,7 +755,7 @@ impl HostMove {
                     ret,
                     ret_mid,
                     ret_hi,
-                    tag: (self.txn.0 as u32) << 10,
+                    tag: u32::from(self.txn.0) << 10,
                     ctrl: ctrl | RESP_MARKED | STATIC_VC_1,
                     len: n,
                 }
@@ -817,7 +817,10 @@ mod in_flight_tests {
                 });
                 stalls += u32::from(full > 0);
                 if niu.reads == reads_before {
-                    assert!(niu.outstanding < f.cap() as u32, "issued at the cap unread");
+                    assert!(
+                        niu.outstanding < u32::from(f.cap()),
+                        "issued at the cap unread"
+                    );
                 }
                 niu.outstanding += 1;
                 f.after_issue();
@@ -830,7 +833,7 @@ mod in_flight_tests {
                 }
             }
             assert!(
-                niu.peak <= f.cap() as u32,
+                niu.peak <= u32::from(f.cap()),
                 "cap {}: peak {}",
                 f.cap(),
                 niu.peak

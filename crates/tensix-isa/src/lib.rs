@@ -21,7 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub use tensix_fw_abi::{compact, dataflow, dm, l1, mailbox, ttinsn};
-pub use tensix_insn::{adc, frontend, isa};
+pub use tensix_insn::{adc, constant, frontend, isa};
 pub use tensix_noc::{arc, dram, eth, noc};
 pub use tensix_numerics::numerics;
 pub use tensix_regs::{cfg, perf, tensix};

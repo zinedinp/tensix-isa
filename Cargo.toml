@@ -12,6 +12,8 @@ keywords = ["tenstorrent", "blackhole", "tensix", "isa", "no-std"]
 categories = ["hardware-support", "no-std", "embedded"]
 
 [workspace.dependencies]
+bitflags = { version = "2", default-features = false }
+proptest = "1.12.0"
 tensix-insn = { version = "0.1.1", path = "crates/tensix-insn" }
 tensix-regs = { version = "0.1.1", path = "crates/tensix-regs" }
 tensix-noc = { version = "0.1.1", path = "crates/tensix-noc" }

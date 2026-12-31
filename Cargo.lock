@@ -383,6 +383,8 @@ dependencies = [
 name = "tensix-fw-abi"
 version = "0.1.1"
 dependencies = [
+ "bitflags",
+ "proptest",
  "tensix-insn",
  "tensix-noc",
  "tensix-regs",
@@ -417,6 +419,9 @@ dependencies = [
 [[package]]
 name = "tensix-noc"
 version = "0.1.1"
+dependencies = [
+ "bitflags",
+]
 
 [[package]]
 name = "tensix-numerics"
@@ -437,6 +442,7 @@ dependencies = [
 name = "tensix-units"
 version = "0.1.1"
 dependencies = [
+ "bitflags",
  "tensix-insn",
  "tensix-numerics",
  "tensix-regs",

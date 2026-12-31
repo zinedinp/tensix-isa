@@ -48,9 +48,11 @@ fn fill(dtype: HostDtype, count: usize, seed: u32) -> Vec<u8> {
         let f = v as f32;
         match dtype {
             HostDtype::F32 => out.extend_from_slice(&f.to_bits().to_le_bytes()),
-            HostDtype::Bf16 => out.extend_from_slice(
-                &tensix_tile::tile::fp32_to_bf16_round(f.to_bits()).to_le_bytes(),
-            ),
+            HostDtype::Bf16 => {
+                out.extend_from_slice(
+                    &tensix_tile::tile::fp32_to_bf16_round(f.to_bits()).to_le_bytes(),
+                );
+            }
             HostDtype::F16 => out.extend_from_slice(
                 &tensix_tile::tile::fp32_to_fp16(f.to_bits())
                     .unwrap()

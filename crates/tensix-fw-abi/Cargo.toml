@@ -11,7 +11,11 @@ categories.workspace = true
 links = "tensix_fw_abi"
 
 [dependencies]
+bitflags.workspace = true
 tensix-insn.workspace = true
 tensix-regs.workspace = true
 tensix-noc.workspace = true
 tensix-tile.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

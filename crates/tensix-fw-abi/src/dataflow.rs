@@ -12,6 +12,7 @@
 //! B and writes out on NC, one batch a credit. A packet of only transfer
 //! batches has no `LAUNCH` and no `KERNEL_WAIT`.
 
+use crate::dm::words::Pair;
 use crate::{
     dm::{self, MoverError},
     l1, mailbox,
@@ -282,21 +283,24 @@ pub fn program(address: u32, length: u32) -> bool {
         && length & (paramed | fused) != (paramed | fused)
         && address % 16 == 0
         && words <= mailbox::PROGRAM_MAX
-        && l1::PROGRAM_CACHE.contains(address as u64, words as u64 * 4)
+        && l1::PROGRAM_CACHE.contains(u64::from(address), u64::from(words) * 4)
 }
 pub fn packet_length(header: [u32; 8]) -> Result<usize, MoverError> {
     if header[0] != dm::op::PAIR
-        || header[3] == 0
-        || header[3] >= 0x8000
-        || header[4] > 1
+        || Pair::capacity(&header) == 0
+        || Pair::capacity(&header) >= 0x8000
+        || Pair::barriers(&header) > 1
         || header[5..].iter().any(|&word| word != 0)
-        || header[1] == 0
-        || header[2] == 0
+        || Pair::reader(&header) == 0
+        || Pair::writer(&header) == 0
     {
         return Err(MoverError::OP);
     }
-    let length = 1u64 + header[1] as u64 + header[2] as u64 + header[4] as u64;
-    if length > dm::LIST_MAX as u64 {
+    let length = 1u64
+        + u64::from(Pair::reader(&header))
+        + u64::from(Pair::writer(&header))
+        + u64::from(Pair::barriers(&header));
+    if length > u64::from(dm::LIST_MAX) {
         return Err(MoverError::LENGTH);
     }
     Ok(length as usize)
@@ -314,7 +318,7 @@ pub const fn dead(value: u32, bound: u32) -> bool {
 /// the batch's counts stay the host's. The host places the word in an earlier batch's gather,
 /// which landed before that batch was pushed.
 pub fn gate(gate_at: u32, bound: u32) -> bool {
-    gate_at == 0 && bound == 0 || gate_at % 4 == 0 && l1::LISTED.contains(gate_at as u64, 4)
+    gate_at == 0 && bound == 0 || gate_at % 4 == 0 && l1::LISTED.contains(u64::from(gate_at), 4)
 }
 
 #[cfg(test)]

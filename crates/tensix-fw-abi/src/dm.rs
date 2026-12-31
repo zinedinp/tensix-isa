@@ -17,6 +17,9 @@
 //! [`DONE`]. On a refused descriptor it writes the reason to [`ERROR`] and
 //! `SEQ` to `DONE` without moving anything, so the host never waits forever.
 
+// First: its macros are used in `record`.
+pub mod words;
+
 mod descriptor;
 mod entry;
 pub mod error;
@@ -46,9 +49,9 @@ pub mod trace_mode;
 /// instruction RAM (`BabyRISCV/README.md`) -- so the image runs in place.
 pub mod nc;
 
-/// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TOTALS`]): one row a
+/// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TraceFlags::TOTALS`]): one row a
 /// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do.
-/// A record pays two clock reads for its own sum, and with [`trace_mode::ENTRIES`] every entry the sums
+/// A record pays two clock reads for its own sum, and with [`trace_mode::TraceFlags::ENTRIES`] every entry the sums
 /// time by what it is ([`b_totals::of_entry`]) does; what B does to add them up falls between
 /// entries, in no sum. Word 0 counts the rows and word 1 the
 /// rows that did not fit; the host zeroes both when it reads them.
@@ -58,11 +61,11 @@ pub mod b_totals;
 mod tests;
 
 pub use descriptor::Descriptor;
-pub use entry::{Entry, Transform, index_pick_flags};
+pub use entry::{Entry, IndexPick, Transform};
 pub use error::MoverError;
 pub use loops::{
     LOOP_DELTA_ENTRIES_MAX, LOOP_DELTAS_PER_ENTRY, LoopBlock, entry_span, loop_delta_pos,
-    loop_delta_unpack, loop_forbidden_in_body, loop_header, loop_span,
+    loop_delta_unpack, loop_forbidden_in_body, loop_span,
 };
 pub use mailbox::*;
 pub use read_plan::{ReadPlan, ReadTable};
@@ -80,7 +83,7 @@ pub const IMAGE_MAX: u64 = crate::l1::roles::BASE[0] - IMAGE_BASE;
 /// and NC's: the mover's `TXN`.
 pub const TXN_B: u8 = 2;
 pub const TXN_NC: u8 = 4;
-/// The NoC transaction ID of RISCV B's prefetch reads ([`record::GATHER_PREFETCH`]): apart from
+/// The NoC transaction ID of RISCV B's prefetch reads ([`record::GatherFlags::PREFETCH`]): apart from
 /// [`TXN_B`], so the entries that drain B's moves -- a kernel's launch, a barrier, a chunk's end
 /// -- leave them in flight. Only an [`op::WAIT`] with [`WAIT_PREFETCH`] drains them, which the
 /// op that reads what they bring puts before its kernel (`docs/guide/matmul.md`).
@@ -109,10 +112,6 @@ pub const MCAST_RUN_ACKS: u32 = 1;
 /// `crate::noc::niu::MAX_REQUEST_BYTES` (a multicast product's strip, up to 16 of them).
 pub const MCAST_LEN_MAX: u32 = 16 * crate::noc::niu::MAX_REQUEST_BYTES;
 
-/// [`op::WRITE_L1_MCAST`]'s word 1 for the rectangle `start..=end`.
-pub const fn mcast_corners(start: (u8, u8), end: (u8, u8)) -> u32 {
-    u32::from_le_bytes([start.0, start.1, end.0, end.1])
-}
 /// [`op::WAIT`]'s word 1 for a wait that also drains the prefetch reads ([`TXN_PREFETCH`]).
 pub const WAIT_PREFETCH: u32 = 1;
 

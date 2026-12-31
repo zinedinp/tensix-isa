@@ -12,10 +12,10 @@
 //! a call site reads like the specification.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 
 use super::model::{Diagram, Label};
 use super::provenance::Provenance;
+use crate::util::emit;
 
 /// Above this many operands, a positional call is a bug farm and the encoder gets
 /// a builder instead. `UNPACR_Regular` has thirteen.
@@ -142,20 +142,18 @@ pub fn render(input: &Input<'_>) -> Result<String, String> {
     let mut out = String::new();
     header(&mut out, input, instructions.len(), layouts.len());
 
-    writeln!(
+    emit!(
         out,
-        "use super::{{DatumLayout, EncodeError, Field, Instruction, InstructionDef, Provenance}};\n"
-    )
-    .unwrap();
+        "use super::{{Bits, DatumLayout, EncodeError, Field, Instruction, InstructionDef, Provenance}};\n"
+    );
 
     // --- definitions -------------------------------------------------------
-    writeln!(
+    emit!(
         out,
         "/// Every instruction encoding, by name. Blackhole's form takes the plain\n\
          /// name; the Wormhole form it supersedes is under [`defs::wormhole`].\n\
          pub mod defs {{\n    use super::*;\n"
-    )
-    .unwrap();
+    );
     for e in &instructions {
         let (name, superseded) = &names[e.key.as_str()];
         if *superseded {
@@ -163,13 +161,12 @@ pub fn render(input: &Input<'_>) -> Result<String, String> {
         }
         emit_def(&mut out, input, e, name, "    ");
     }
-    writeln!(
+    emit!(
         out,
         "    /// Encodings Blackhole replaces. Present so that the difference is\n\
          \x20   /// visible and testable, not so that they can be used here.\n\
          \x20   pub mod wormhole {{\n        use super::super::*;\n"
-    )
-    .unwrap();
+    );
     for e in &instructions {
         let (name, superseded) = &names[e.key.as_str()];
         if !*superseded {
@@ -177,15 +174,14 @@ pub fn render(input: &Input<'_>) -> Result<String, String> {
         }
         emit_def(&mut out, input, e, name, "        ");
     }
-    writeln!(out, "    }}\n}}\n").unwrap();
+    emit!(out, "    }}\n}}\n");
 
     // --- flat table --------------------------------------------------------
-    writeln!(
+    emit!(
         out,
         "/// Every instruction encoding, for table-wide checks.\n\
          pub static ALL: &[&InstructionDef] = &["
-    )
-    .unwrap();
+    );
     for e in &instructions {
         let (name, superseded) = &names[e.key.as_str()];
         let path = if *superseded {
@@ -193,62 +189,90 @@ pub fn render(input: &Input<'_>) -> Result<String, String> {
         } else {
             format!("defs::{name}")
         };
-        writeln!(out, "    &{path},").unwrap();
+        emit!(out, "    &{path},");
     }
-    writeln!(out, "];\n").unwrap();
+    emit!(out, "];\n");
 
     // --- datum layouts -----------------------------------------------------
-    writeln!(
+    emit!(
         out,
         "/// The documented bit layout of each datum type in `Src` and `Dst`.\n\
          ///\n\
          /// The coprocessor does not entirely follow IEEE 754, so conversions are\n\
          /// built against these rather than against assumptions.\n\
          pub mod datum {{\n    use super::*;\n"
-    )
-    .unwrap();
+    );
     for d in &layouts {
         emit_layout(&mut out, input, d);
     }
-    writeln!(out, "}}\n").unwrap();
-    writeln!(out, "/// Every datum layout, for table-wide checks.\npub static ALL_LAYOUTS: &[&DatumLayout] = &[").unwrap();
+    emit!(out, "}}\n");
+    emit!(
+        out,
+        "/// Every datum layout, for table-wide checks.\npub static ALL_LAYOUTS: &[&DatumLayout] = &["
+    );
     for d in &layouts {
-        writeln!(out, "    &datum::{},", d.key.to_uppercase()).unwrap();
+        emit!(out, "    &datum::{},", d.key.to_uppercase());
     }
-    writeln!(out, "];\n").unwrap();
+    emit!(out, "];\n");
 
     // --- encoders ----------------------------------------------------------
-    writeln!(
+    emit!(
         out,
+        "/// `$value` as an operand of its field's width, or the refusal of the encoder it is in.\n\
+         macro_rules! fitted {{\n    ($def:expr, $field:literal, $value:expr) => {{\n\
+         \x20       match $def.operand($field, $value) {{\n\
+         \x20           Ok(operand) => operand,\n            Err(e) => return Err(e),\n        }}\n    }};\n}}\n"
+    );
+    encoders(
+        &mut out,
+        &instructions,
+        &names,
         "/// One encoder per instruction, taking its operands from the high bits of\n\
-         /// the word down — the order the specification lists them in.\n\
-         pub mod encode {{\n    use super::*;\n"
-    )
-    .unwrap();
-    for e in &instructions {
-        let (name, superseded) = &names[e.key.as_str()];
-        if *superseded {
-            continue;
+         /// the word down — the order the specification lists them in — as plain words, and\n\
+         /// refusing one that does not fit its field. [`typed`] has the encoders that cannot refuse.",
+        "encode",
+        emit_encoder,
+    );
+    encoders(
+        &mut out,
+        &instructions,
+        &names,
+        "/// The encoders of [`encode`] for operands their types already hold to their\n\
+         /// fields ([`Bits`]): there is nothing left to refuse, so each returns its instruction.",
+        "typed",
+        |out, e, name, scope, pad| emit_typed(out, e, name, &format!("defs{scope}"), pad),
+    );
+
+    Ok(out)
+}
+
+/// A module of one encoder an instruction, the forms Blackhole replaces in a `wormhole` of its own.
+fn encoders(
+    out: &mut String,
+    instructions: &[Entry<'_>],
+    names: &BTreeMap<&str, (String, bool)>,
+    doc: &str,
+    module: &str,
+    emit: impl Fn(&mut String, &Entry<'_>, &str, &str, &str),
+) {
+    let forms = |out: &mut String, of_wormhole: bool, scope: &str, pad: &str| {
+        for e in instructions {
+            let (name, superseded) = &names[e.key.as_str()];
+            if *superseded == of_wormhole {
+                emit(out, e, name, scope, pad);
+            }
         }
-        emit_encoder(&mut out, e, name, "defs", "    ");
-    }
-    writeln!(
+    };
+    emit!(out, "{doc}\npub mod {module} {{\n    use super::*;\n");
+    forms(out, false, "", "    ");
+    emit!(
         out,
         "    /// Encoders for the forms Blackhole replaces. Reaching one has to be\n\
          \x20   /// deliberate.\n\
          \x20   pub mod wormhole {{\n        use super::super::*;\n"
-    )
-    .unwrap();
-    for e in &instructions {
-        let (name, superseded) = &names[e.key.as_str()];
-        if !*superseded {
-            continue;
-        }
-        emit_encoder(&mut out, e, name, "defs::wormhole", "        ");
-    }
-    writeln!(out, "    }}\n}}").unwrap();
-
-    Ok(out)
+    );
+    forms(out, true, "::wormhole", "        ");
+    emit!(out, "    }}\n}}\n");
 }
 
 fn header(out: &mut String, input: &Input<'_>, instructions: usize, layouts: usize) {
@@ -256,7 +280,7 @@ fn header(out: &mut String, input: &Input<'_>, instructions: usize, layouts: usi
     for (p, _) in input.provenance.values() {
         *counts.entry(p.variant_name()).or_default() += 1;
     }
-    writeln!(
+    emit!(
         out,
         "//! The Tensix instruction set, generated from `Diagrams/Src/Bits32.py`.\n\
          //!\n\
@@ -292,8 +316,7 @@ fn header(out: &mut String, input: &Input<'_>, instructions: usize, layouts: usi
         counts.get("WormholeOnly").copied().unwrap_or(0),
         counts.get("Measured").copied().unwrap_or(0),
         input.corroborated.len(),
-    )
-    .unwrap();
+    );
 }
 
 fn operands(d: &Diagram) -> Vec<(&str, &super::model::DrawnField)> {
@@ -474,8 +497,8 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
     let mnemonic = &e.mnemonic;
     let doc = provenance_doc(&e.key, prov, page);
 
-    writeln!(out, "{pad}/// `{}`. {doc}{corroborated}{withheld}", e.key).unwrap();
-    writeln!(
+    emit!(out, "{pad}/// `{}`. {doc}{corroborated}{withheld}", e.key);
+    emit!(
         out,
         "{pad}pub static {name}: InstructionDef = InstructionDef::new(\n\
          {pad}    \"{}\",\n{pad}    \"{mnemonic}\",\n{pad}    {:#04x},\n\
@@ -486,8 +509,7 @@ fn emit_def(out: &mut String, input: &Input<'_>, e: &Entry<'_>, name: &str, pad:
         fields.join(", "),
         fixed.join(", "),
         unspecified(d),
-    )
-    .unwrap();
+    );
     out.push('\n');
 }
 
@@ -514,8 +536,8 @@ fn emit_layout(out: &mut String, input: &Input<'_>, d: &Diagram) {
             _ => None,
         })
         .collect();
-    writeln!(out, "    /// `{}`, from `{page}`.", d.key).unwrap();
-    writeln!(
+    emit!(out, "    /// `{}`, from `{page}`.", d.key);
+    emit!(
         out,
         "    pub static {}: DatumLayout = DatumLayout::new(\"{}\", {}, &[{}], &[{}], \"{page}\");\n",
         d.key.to_uppercase(),
@@ -523,43 +545,122 @@ fn emit_layout(out: &mut String, input: &Input<'_>, d: &Diagram) {
         d.nbits,
         fields.join(", "),
         fixed.join(", "),
-    )
-    .unwrap();
+    );
 }
 
-fn emit_encoder(out: &mut String, e: &Entry<'_>, name: &str, defs: &str, pad: &str) {
-    let d = e.diagram;
-    // Each with its index in the definition's fields, which hold the withheld ones too.
-    let args: Vec<(usize, String)> = operands(d)
+/// One operand an encoder takes.
+struct Arg {
+    /// Its index in the definition's fields, which hold the withheld ones too.
+    index: usize,
+    name: String,
+    width: u8,
+}
+
+/// The operands the encoders of `d` offer.
+fn offered(d: &Diagram) -> Vec<Arg> {
+    operands(d)
         .iter()
         .enumerate()
         .filter(|(_, (n, _))| !WITHHELD.iter().any(|(k, f, _)| *k == d.key && f == n))
-        .map(|(i, (n, _))| (i, snake(n)))
+        .map(|(index, (n, f))| Arg {
+            index,
+            name: snake(n),
+            width: f.width,
+        })
+        .collect()
+}
+
+/// The instruction word of `args`, each read as `value` says.
+fn word_expr(name: &str, defs: &str, args: &[Arg], value: impl Fn(&str) -> String) -> String {
+    let placed = args.iter().map(|a| {
+        format!(
+            " | def.fields()[{}].place({}.get())",
+            a.index,
+            value(&a.name)
+        )
+    });
+    format!(
+        "let def = &{defs}::{name};\nInstruction::new(def.skeleton(){}, def)",
+        placed.collect::<String>()
+    )
+}
+
+/// The encoder whose operands' types hold them to their fields, so that it has nothing to refuse.
+fn emit_typed(out: &mut String, e: &Entry<'_>, name: &str, defs: &str, pad: &str) {
+    let args = offered(e.diagram);
+    if args.len() <= POSITIONAL_LIMIT {
+        let params: Vec<String> = args
+            .iter()
+            .map(|a| format!("{}: Bits<{}>", a.name, a.width))
+            .collect();
+        emit!(
+            out,
+            "{pad}/// `{}`.\n{pad}pub const fn {}({}) -> Instruction {{\n{}\n{pad}}}\n",
+            e.key,
+            snake(name),
+            params.join(", "),
+            word_expr(name, defs, &args, str::to_string),
+        );
+        return;
+    }
+    let ty = camel(name);
+    let fields: String = args
+        .iter()
+        .map(|a| format!("{pad}    pub {}: Bits<{}>,\n", a.name, a.width))
         .collect();
-    let fn_name = snake(name);
+    let zeros: String = args
+        .iter()
+        .map(|a| format!("{pad}        {}: Bits::ZERO,\n", a.name))
+        .collect();
+    emit!(
+        out,
+        "{pad}/// `{}`'s operands, by name.\n\
+         {pad}#[derive(Copy, Clone, Debug, Eq, PartialEq)]\n\
+         {pad}pub struct {ty} {{\n{fields}{pad}}}\n\n\
+         {pad}impl {ty} {{\n\
+         {pad}    /// Every operand zero. Fixed bits are added by [`Self::encode`].\n\
+         {pad}    pub const ZERO: Self = {ty} {{\n{zeros}{pad}    }};\n\n\
+         {pad}    pub const fn encode(self) -> Instruction {{\n{}\n{pad}    }}\n\
+         {pad}}}\n",
+        e.key,
+        word_expr(name, defs, &args, |a| format!("self.{a}")),
+    );
+}
+
+/// The encoder of plain words: each held to its field, then the one of [`emit_typed`].
+fn emit_encoder(out: &mut String, e: &Entry<'_>, name: &str, scope: &str, pad: &str) {
+    let args = offered(e.diagram);
+    let defs = format!("defs{scope}");
+    let typed = format!("typed{scope}");
 
     if args.len() <= POSITIONAL_LIMIT {
-        let params: Vec<String> = args.iter().map(|(_, n)| format!("{n}: u32")).collect();
-        writeln!(out, "{pad}/// `{}`.", e.key).unwrap();
-        writeln!(
+        let fn_name = snake(name);
+        let names: Vec<&str> = args.iter().map(|a| a.name.as_str()).collect();
+        let params: Vec<String> = names.iter().map(|n| format!("{n}: u32")).collect();
+        let fitted: String = args
+            .iter()
+            .map(|a| {
+                format!(
+                    "let {0} = fitted!({defs}::{name}, {1}, {0});\n",
+                    a.name, a.index
+                )
+            })
+            .collect();
+        emit!(
             out,
-            "{pad}pub const fn {fn_name}({}) -> Result<Instruction, EncodeError> {{",
-            params.join(", ")
-        )
-        .unwrap();
-        writeln!(out, "{pad}    let def = &{defs}::{name};").unwrap();
-        let binding = if args.is_empty() { "let" } else { "let mut" };
-        writeln!(out, "{pad}    {binding} word = def.skeleton();").unwrap();
-        for (i, arg) in &args {
-            emit_place(out, pad, "    ", *i, arg, arg);
-        }
-        writeln!(out, "{pad}    Ok(Instruction::new(word, def))\n{pad}}}\n").unwrap();
+            "{pad}/// `{}`.\n\
+             {pad}pub const fn {fn_name}({}) -> Result<Instruction, EncodeError> {{\n\
+             {fitted}Ok({typed}::{fn_name}({}))\n{pad}}}\n",
+            e.key,
+            params.join(", "),
+            names.join(", "),
+        );
         return;
     }
 
     // Too many operands to pass positionally without inviting a transposition.
     let ty = camel(name);
-    writeln!(
+    emit!(
         out,
         "{pad}/// `{}`, built field by field.\n\
          {pad}///\n\
@@ -567,69 +668,52 @@ fn emit_encoder(out: &mut String, e: &Entry<'_>, name: &str, defs: &str, pad: &s
          {pad}/// transposition, so each is named: `{ty}::ZERO.{}(1).encode()`.",
         e.key,
         args.len(),
-        args[0].1
-    )
-    .unwrap();
-    writeln!(out, "{pad}#[derive(Copy, Clone, Debug, Eq, PartialEq)]").unwrap();
-    writeln!(out, "{pad}pub struct {ty} {{").unwrap();
-    for (_, arg) in &args {
-        writeln!(out, "{pad}    {arg}: u32,").unwrap();
+        args[0].name
+    );
+    emit!(out, "{pad}#[derive(Copy, Clone, Debug, Eq, PartialEq)]");
+    emit!(out, "{pad}pub struct {ty} {{");
+    for Arg { name, .. } in &args {
+        emit!(out, "{pad}    {name}: u32,");
     }
-    writeln!(out, "{pad}}}\n").unwrap();
-    writeln!(out, "{pad}impl {ty} {{").unwrap();
-    writeln!(
+    emit!(out, "{pad}}}\n");
+    emit!(out, "{pad}impl {ty} {{");
+    emit!(
         out,
         "{pad}    /// Every operand zero. Fixed bits are added by [`Self::encode`]."
-    )
-    .unwrap();
-    writeln!(out, "{pad}    pub const ZERO: Self = {ty} {{").unwrap();
-    for (_, arg) in &args {
-        writeln!(out, "{pad}        {arg}: 0,").unwrap();
+    );
+    emit!(out, "{pad}    pub const ZERO: Self = {ty} {{");
+    for Arg { name, .. } in &args {
+        emit!(out, "{pad}        {name}: 0,");
     }
-    writeln!(out, "{pad}    }};\n").unwrap();
-    for (_, arg) in &args {
-        writeln!(
+    emit!(out, "{pad}    }};\n");
+    for Arg { name, .. } in &args {
+        emit!(
             out,
-            "{pad}    pub const fn {arg}(mut self, value: u32) -> Self {{\n\
-             {pad}        self.{arg} = value;\n\
+            "{pad}    pub const fn {name}(mut self, value: u32) -> Self {{\n\
+             {pad}        self.{name} = value;\n\
              {pad}        self\n\
              {pad}    }}\n"
-        )
-        .unwrap();
+        );
     }
-    writeln!(
+    let fitted: String = args
+        .iter()
+        .map(|a| {
+            format!(
+                "{0}: fitted!({defs}::{name}, {1}, self.{0}),\n",
+                a.name, a.index
+            )
+        })
+        .collect();
+    emit!(
         out,
-        "{pad}    pub const fn encode(self) -> Result<Instruction, EncodeError> {{"
-    )
-    .unwrap();
-    writeln!(out, "{pad}        let def = &{defs}::{name};").unwrap();
-    writeln!(out, "{pad}        let mut word = def.skeleton();").unwrap();
-    for (i, arg) in &args {
-        emit_place(out, pad, "        ", *i, arg, &format!("self.{arg}"));
-    }
-    writeln!(
-        out,
-        "{pad}        Ok(Instruction::new(word, def))\n{pad}    }}\n{pad}}}\n"
-    )
-    .unwrap();
-}
-
-/// Check one operand fits its field, then place it.
-fn emit_place(out: &mut String, pad: &str, indent: &str, i: usize, _name: &str, value: &str) {
-    writeln!(
-        out,
-        "{pad}{indent}let f = def.fields()[{i}];\n\
-         {pad}{indent}if !f.fits({value}) {{\n\
-         {pad}{indent}    return Err(EncodeError::FieldTooLarge {{\n\
-         {pad}{indent}        instruction: def.key(),\n\
-         {pad}{indent}        field: f.name(),\n\
-         {pad}{indent}        value: {value},\n\
-         {pad}{indent}        width: f.width(),\n\
-         {pad}{indent}    }});\n\
-         {pad}{indent}}}\n\
-         {pad}{indent}word |= f.place({value});"
-    )
-    .unwrap();
+        "{pad}    /// The operands, each held to its field.\n\
+         {pad}    pub const fn checked(self) -> Result<{typed}::{ty}, EncodeError> {{\n\
+         Ok({typed}::{ty} {{\n{fitted}}})\n{pad}    }}\n\n\
+         {pad}    pub const fn encode(self) -> Result<Instruction, EncodeError> {{\n\
+         match self.checked() {{\nOk(operands) => Ok(operands.encode()),\nErr(e) => Err(e),\n}}\n\
+         {pad}    }}\n\
+         {pad}}}\n"
+    );
 }
 
 /// `SFPSTORE_BH` -> `sfpstore_bh`, `WhichPackers` -> `which_packers`.
