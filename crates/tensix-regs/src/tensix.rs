@@ -569,6 +569,14 @@ pub const BACKEND_RESET_MASK: u32 = {
 /// (`tensix_kernels::datapath::vector_unit_reset`).
 pub const BACKEND_PULSE_MASK: u32 = BACKEND_RESET_MASK & !(1 << 10);
 
+/// Which blocks of a tile have their clock stopped while they are idle, a bit a block
+/// (`RISCV_DEBUG_REG_CG_CTRL_EN`, `ClockGating.md`). Zero after a chip reset; firmware may set it.
+///
+/// A reset bit acts on a running clock only, and the Matrix Unit's gater clocks `SrcA`'s banks too:
+/// pulsed while the unit idles behind its gater, [`BACKEND_PULSE_MASK`] leaves the banks the unit
+/// holds with it. Clear the gaters around a pulse.
+pub const CLOCK_GATERS: u64 = 0xFFB1_2244;
+
 // The Manual TTSync registers must sit inside the load-adjacency hazard range,
 // since that range is what callers use to decide whether a load is affected.
 const _: () = assert!(COPROCESSOR_DONE_CHECK > PC_BUF_BASE);
