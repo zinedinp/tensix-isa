@@ -6,7 +6,7 @@
 //! such a list costs the host (its MMIO is uncached,
 //! `docs/learnings/ttsim-divergence.md` measurement M). A record names the
 //! tensors instead ([`TensorRef`]: a handful of words for any size) and what to
-//! do with them, and [`expand`] produces the entries of the plain list, one at a
+//! do with them, and [`expand()`] produces the entries of the plain list, one at a
 //! time, for the mover to run as it runs any other. The host expands every record
 //! first too, so a record the mover would refuse is refused before it crosses
 //! PCIe -- and `tensix_kernels::tensor`'s tests hold the expansion to plain list
@@ -16,6 +16,7 @@
 //! below, followed by two entries per tensor; [`len`] says how many entries in
 //! all. Records sit in a list among plain entries, and a list never splits one.
 
+mod bounds;
 mod by_column;
 mod expand;
 mod gather;
@@ -38,7 +39,7 @@ pub use tensor_ref::*;
 use super::words::{
     CopyBytes, CopyOp, Fill, FillOp, L1Copy, Move, MoveOp, Poke, RepSteps, ops, words,
 };
-use super::{BF16_TILE_SLOT, MoverError, TILE_SLOT, error, op};
+use super::{BF16_TILE_SLOT, MoverError, TILE_SLOT, op};
 #[cfg(test)]
 use super::{Entry, Mover, TILE_DATA};
 use crate::l1::{SLOT_BYTES, SLOT_DATA};
