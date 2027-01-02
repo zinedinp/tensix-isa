@@ -16,6 +16,7 @@ tensix-insn.workspace = true
 tensix-regs.workspace = true
 tensix-noc.workspace = true
 tensix-tile.workspace = true
+tensix-units.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

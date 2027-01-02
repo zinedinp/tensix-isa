@@ -23,3 +23,4 @@ use tensix_insn::isa;
 use tensix_noc::{dram, eth, noc};
 use tensix_regs::tensix;
 use tensix_tile::{format, tile};
+use tensix_units::sync;

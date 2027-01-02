@@ -71,7 +71,8 @@ pub fn tilize_tiles<D: Datum>(
             // A face's rows follow one another in the image.
             let first = FACE_SIDE * down;
             let face = &mut datums[face_row(first, across) * FACE_ROW_BYTES..][..FACE_BYTES];
-            for (r, dst) in face.chunks_exact_mut(FACE_ROW_BYTES).enumerate() {
+            let (face_rows, _) = face.as_chunks_mut::<FACE_ROW_BYTES>();
+            for (r, dst) in face_rows.iter_mut().enumerate() {
                 let row = TILE_SIDE * i + first + r;
                 if row >= rows || width == 0 {
                     dst.fill(0);

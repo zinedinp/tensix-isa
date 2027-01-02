@@ -389,6 +389,7 @@ dependencies = [
  "tensix-noc",
  "tensix-regs",
  "tensix-tile",
+ "tensix-units",
 ]
 
 [[package]]

@@ -197,7 +197,7 @@ impl GatherWord {
     /// [`crate::format::TileFormat::slot_bytes`], each read whole into an L1 slot of the same size
     /// (`b_at + (kk * cols + j) * slot`: more tiles in a ring than an FP32 `B`'s,
     /// `docs/guide/storage-formats.md`), where the kernel unpacks it in its own format
-    /// (`tensix_kernels::matmul::SrcRoute::Tf32WithB`). A packed `B` is untransposed only, but for BF16
+    /// (`tensix_kernels::matmul::SrcRoute::Tf32WithB`). A packed `B` is untransposed, or
     /// transposed by the kernel ([`GatherFlags::B_UNPACK_TRANSPOSE`]); with every other flag, and in
     /// a [`PrefetchCursor`], as an FP32 `B` is. Its tensor's padding is the writer's (zero for a
     /// stored weight): nothing is filled.
@@ -253,9 +253,9 @@ impl GatherWord {
         Self(self.0 & (Self::KT.mask() | Self::B_FORMAT.mask() | flags.bits()))
     }
 
-    /// Whether this names a transposed packed `B` that a [`GATHER`] refuses: one is read only as
-    /// it lies, for the kernel's unpacker to transpose ([`GatherFlags::B_UNPACK_TRANSPOSE`]: BF16 and the
-    /// block floats, whose faces are unpacked to `SrcA` and transposed there as an FP32 one is).
+    /// Whether this names a transposed packed `B` that a [`GATHER`] refuses: one is read only as it lies, for the
+    /// kernel's unpacker to transpose ([`GatherFlags::B_UNPACK_TRANSPOSE`]), which decodes a face and transposes it
+    /// on its way into `SrcA`, whatever its format. The mover transposes FP32 datums alone.
     // The bits are tested here, not by `contains`: `run_record` is laid out anew by the latter.
     pub(super) const fn b_transpose_refused(self) -> bool {
         self.b_packed()

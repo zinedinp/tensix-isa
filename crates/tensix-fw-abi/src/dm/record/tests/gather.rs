@@ -623,15 +623,20 @@ fn a_gather_word_keeps_its_flags_and_fields_apart() {
     );
 }
 
-/// A BF16 `B` is read from its own slots: each tile's whole
-/// [`super::super::BF16_TILE_SLOT`] from where a BF16 tensor keeps it (slot `t / n` of 2,112
-/// bytes on channel `t % n`), into a 2,112-byte L1 slot of its own (an FP32 `B`'s ring holds
-/// half the tiles in the same bytes), and `A`'s entries are untouched -- whole, thin, transposed, resident, streamed. A transposed BF16
-/// `B` is read as it lies for the kernel's unpacker to transpose ([`GatherFlags::B_UNPACK_TRANSPOSE`]);
-/// read transposed by the mover, or in another packed format, it is refused.
+/// A packed `B` is read from its own slots: each tile's whole slot from where a tensor of its format keeps it (slot
+/// `t / n` of the format's bytes on channel `t % n`), into an L1 slot of its own of the same size (an FP32 `B`'s ring
+/// holds fewer tiles in the same bytes), and `A`'s entries are untouched -- whole, thin, transposed, resident,
+/// streamed. A transposed one is read as it lies for the kernel's unpacker to transpose
+/// ([`GatherFlags::B_UNPACK_TRANSPOSE`]); read transposed by the mover, it is refused.
 #[test]
-fn a_bf16_b_reads_its_own_slots_whole() {
-    use super::super::BF16_TILE_SLOT;
+fn a_packed_b_reads_its_own_slots_whole() {
+    for format in &super::super::GATHER_FORMATS[1..] {
+        packed_b_reads_its_own_slots(*format);
+    }
+}
+
+fn packed_b_reads_its_own_slots(format: crate::tile::L1Format) {
+    let slot_bytes = crate::format::TileFormat::new(format).slot_bytes() as u32;
     let (a, b) = operands();
     let ([a0, a1], [b0, b1]) = (a.encode(), b.encode());
     let Block {
@@ -674,11 +679,19 @@ fn a_bf16_b_reads_its_own_slots_whole() {
         flagged(ahead | UNPACKED),
     ] {
         let f32_b = gather(word).unwrap();
-        let bf16_b = gather(word.with_b_format(crate::tile::L1Format::Bf16).unwrap()).unwrap();
-        assert_eq!(f32_b.len(), bf16_b.len(), "{word:?}");
+        let packed_b = gather(word.with_b_format(format).unwrap()).unwrap();
+        assert_eq!(f32_b.len(), packed_b.len(), "{word:?}");
         let first_b = f32_b.iter().position(|e| e[4] >= 0x6_0000).unwrap();
-        assert_eq!(bf16_b[..first_b], f32_b[..first_b], "A's entries, {word:?}");
-        for (n, (got, was)) in bf16_b[first_b..].iter().zip(&f32_b[first_b..]).enumerate() {
+        assert_eq!(
+            packed_b[..first_b],
+            f32_b[..first_b],
+            "A's entries, {word:?}"
+        );
+        for (n, (got, was)) in packed_b[first_b..]
+            .iter()
+            .zip(&f32_b[first_b..])
+            .enumerate()
+        {
             let (kk, j) = (n as u32 / cols, n as u32 % cols);
             let tile = if word.contains(GatherFlags::B_TRANSPOSED) {
                 b.first + (j0 + j) * b.ct + kk
@@ -690,53 +703,25 @@ fn a_bf16_b_reads_its_own_slots_whole() {
                 op::READ,
                 u32::from(b.channels[c]),
                 was[2],
-                b.base[c] + slot * BF16_TILE_SLOT as u32,
-                0x6_0000 + (kk * cols + j) * BF16_TILE_SLOT as u32,
-                BF16_TILE_SLOT as u32,
+                b.base[c] + slot * slot_bytes,
+                0x6_0000 + (kk * cols + j) * slot_bytes,
+                slot_bytes,
                 0,
                 0,
             ];
             assert_eq!(*got, want, "{word:?}, B tile {n}");
             assert_eq!(
                 got[4] - 0x6_0000,
-                (was[4] - 0x6_0000) / TILE_SLOT as u32 * BF16_TILE_SLOT as u32,
+                (was[4] - 0x6_0000) / TILE_SLOT as u32 * slot_bytes,
                 "the FP32 B's L1 slot, compacted"
             );
             cases += 1;
         }
     }
     assert!(cases > 50);
-    // A block-float `B` the kernel transposes is read as BF16's is, from its own format's slots.
-    for format in [crate::tile::L1Format::Bfp8, crate::tile::L1Format::Bfp4] {
-        let slot = crate::format::TileFormat::new(format).slot_bytes() as u32;
-        let f32_b = gather(PLAIN.with(UNPACKED)).unwrap();
-        let got = gather(PLAIN.with_b_format(format).unwrap().with(UNPACKED)).unwrap();
-        let first_b = f32_b.iter().position(|e| e[4] >= 0x6_0000).unwrap();
-        assert_eq!(got.len(), f32_b.len());
-        for (n, e) in got[first_b..].iter().enumerate() {
-            let (kk, j) = (n as u32 / cols, n as u32 % cols);
-            let tile = b.first + (j0 + j) * b.ct + kk;
-            let (at, c) = (tile / b.n as u32, (tile % b.n as u32) as usize);
-            assert_eq!(
-                [e[0], e[1], e[3], e[4], e[5]],
-                [
-                    op::READ,
-                    u32::from(b.channels[c]),
-                    b.base[c] + at * slot,
-                    0x6_0000 + (kk * cols + j) * slot,
-                    slot
-                ],
-                "{format:?}, B tile {n}"
-            );
-        }
-    }
-    let bfp8 = PLAIN.with_b_format(crate::tile::L1Format::Bfp8).unwrap();
-    for bad in [
-        super::bf16_b().with(GatherFlags::B_TRANSPOSED),
-        bfp8.with(GatherFlags::B_TRANSPOSED),
-    ] {
-        assert_eq!(gather(bad), Err(MoverError::RANGE), "{bad:?}");
-    }
+    let bad = PLAIN.with_b_format(format).unwrap();
+    let bad = bad.with(GatherFlags::B_TRANSPOSED);
+    assert_eq!(gather(bad), Err(MoverError::RANGE), "{bad:?}");
 }
 
 /// A `B` the unpacker transposes is read as it lies: the same tiles, to the same slots, as
